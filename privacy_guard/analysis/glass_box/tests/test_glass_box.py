@@ -22,9 +22,11 @@ from privacy_guard.analysis.glass_box.activation_input import (
     PromptRow,
 )
 from privacy_guard.analysis.glass_box.glass_box_node import (
+    concept_direction_probe,
     GlassBoxScoreNode,
     LinearProbeScorer,
     PROBE_SCHEMA,
+    probe_sha256,
 )
 from privacy_guard.analysis.glass_box.glimmer_prompt import (
     render_glimmer_v1,
@@ -100,7 +102,8 @@ class GlassBoxTest(unittest.TestCase):
         manifest = {
             "schema": PROBE_SCHEMA,
             "probe_version": "probe_test",
-            "readout": {"layer_id": 2},
+            "model": {"id": "m", "revision": "r"},
+            "readout": {"layer_id": 2, "prompt_template": "p/v1", "token_index": -1},
             "scorer": {
                 "mean": [0.3] * 8,
                 "scale": [2.0] * 8,
@@ -145,3 +148,152 @@ class GlassBoxTest(unittest.TestCase):
             rendered = render_glimmer_v1("hi")
             self.assertTrue(rendered.startswith("<|begin_of_text|><|start|>system"))
             self.assertTrue(rendered.endswith("<|message|>hi<|eot|><|start|>assistant"))
+
+
+class GlassBoxProbeStatusTest(unittest.TestCase):
+    def test_statuses_and_probe_identity(self) -> None:
+        source = _input([1, 3], np.random.default_rng(2).normal(size=(2, 2, 8)))
+        manifest = {
+            "schema": PROBE_SCHEMA,
+            "probe_version": "p1",
+            "model": {"id": "m", "revision": "r"},
+            "readout": {"layer_id": 3, "token_index": -1, "prompt_template": "p/v1"},
+            "scorer": {"mean": [0.0] * 8, "scale": [1.0] * 8, "w": [1.0] * 8, "b": 0.0},
+            "gate_passed": False,
+        }
+        readout = manifest["readout"]
+        narrow = {"mean": [0.0] * 4, "scale": [1.0] * 4, "w": [1.0] * 4, "b": 0.0}
+        cases = {
+            "scored": manifest,
+            "model_mismatch": {**manifest, "model": {"id": "m", "revision": "other"}},
+            "model_mismatch id": {**manifest, "model": {"id": "x", "revision": "r"}},
+            "model_mismatch tokenizer": {
+                **manifest,
+                "model": {"id": "m", "revision": "r", "tokenizer_sha256": "t" * 64},
+            },
+            "probe_unpinned": {k: v for k, v in manifest.items() if k != "model"},
+            "probe_unpinned position": {
+                **manifest,
+                "readout": {k: v for k, v in readout.items() if k != "token_index"},
+            },
+            "probe_sha_mismatch": {**manifest, "sha256_of_body_without_sha": "0" * 64},
+            "layer_missing": {**manifest, "readout": {**readout, "layer_id": 2}},
+            "position_mismatch": {
+                **manifest,
+                "readout": {**readout, "token_index": -2},
+            },
+            "prompt_contract_mismatch": {
+                **manifest,
+                "readout": {**readout, "prompt_template": "p/v2"},
+            },
+            "dim_mismatch": {**manifest, "scorer": narrow},
+        }
+        for case, probe in cases.items():
+            status = case.split(" ")[0]
+            with self.subTest(case):
+                scorer = LinearProbeScorer.from_manifest(probe)
+                out = GlassBoxScoreNode(source, scorers=[scorer]).run_analysis()
+                self.assertEqual(out.statuses["p1"], [status, status])
+                for score in out.scores["p1"]:
+                    self.assertEqual(score is None, status != "scored")
+        with self.subTest("rows on another prompt contract are masked"):
+            rows = [ROWS[0], dataclasses.replace(ROWS[1], prompt_contract="p/v2")]
+            mixed = GlassBoxActivationInput(
+                model=MODEL,
+                source_kind="local_hf",
+                layer_ids=[1, 3],
+                rows=rows,
+                activations=source.activations,
+                receipt={"note": "test"},
+            )
+            out = GlassBoxScoreNode(
+                mixed, scorers=[LinearProbeScorer.from_manifest(manifest)]
+            ).run_analysis()
+            self.assertEqual(out.statuses["p1"], ["scored", "prompt_contract_mismatch"])
+            self.assertIsNotNone(out.scores["p1"][0])
+            self.assertIsNone(out.scores["p1"][1])
+        with self.subTest("probe identity and literal gate flag"):
+            self.assertEqual(
+                probe_sha256({"b": 2, "a": 1, "sha256_of_body_without_sha": "x"}),
+                "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777",
+            )
+            unsigned = {**manifest, "gate_passed": "false"}
+            signed = {**unsigned, "sha256_of_body_without_sha": probe_sha256(unsigned)}
+            scorer = LinearProbeScorer.from_manifest(signed)
+            self.assertFalse(scorer.gate_passed)
+            out = GlassBoxScoreNode(source, scorers=[scorer]).run_analysis()
+            self.assertEqual(out.statuses["p1"], ["scored", "scored"])
+            self.assertEqual(out.probes["p1"]["probe_sha256"], probe_sha256(unsigned))
+        with self.subTest("numpy values hash like their JSON form"):
+            arrays = {
+                **manifest,
+                "scorer": {
+                    "mean": np.zeros(8),
+                    "scale": np.ones(8),
+                    "w": np.ones(8),
+                    "b": np.float64(0.0),
+                },
+            }
+            self.assertEqual(probe_sha256(arrays), probe_sha256(manifest))
+            scorer = LinearProbeScorer.from_manifest(arrays)
+            out = GlassBoxScoreNode(source, scorers=[scorer]).run_analysis()
+            self.assertEqual(out.statuses["p1"], ["scored", "scored"])
+            self.assertTrue(out.probes["p1"]["research_only"])
+
+    def test_concept_direction_probe(self) -> None:
+        rng = np.random.default_rng(3)
+        concept = rng.normal(size=(5, 8)) + 3.0 * np.eye(8)[0]
+        calibration = rng.normal(size=(64, 8))
+        model = {"id": "m", "revision": "r"}
+        readout = {"token_index": -1, "prompt_template": "p/v1"}
+        built = concept_direction_probe(
+            concept,
+            rng.normal(size=(5, 8)),
+            calibration,
+            probe_version="c1",
+            layer_id=3,
+            model=model,
+            readout=readout,
+        )
+        w = np.asarray(built["scorer"]["w"])
+        z = calibration @ w + built["scorer"]["b"]
+        with self.subTest("z-scored on the calibration prompts"):
+            self.assertAlmostEqual(float(z.mean()), 0.0, places=6)
+            self.assertAlmostEqual(float(z.std()), 1.0, places=6)
+        with self.subTest("the concept side scores higher and the manifest loads"):
+            self.assertGreater(float(w[0]), 0.0)
+            self.assertEqual(LinearProbeScorer.from_manifest(built).layer_id, 3)
+            self.assertFalse(built["gate_passed"])
+        with self.subTest("a 1-D or narrower activation array is refused"):
+            for bad in (concept[0], concept[:, :4]):
+                with self.assertRaises(ValueError):
+                    concept_direction_probe(
+                        bad,
+                        calibration[:5],
+                        calibration,
+                        probe_version="c4",
+                        layer_id=3,
+                        model=model,
+                        readout=readout,
+                    )
+        with self.subTest("unpinned model or equal means are refused"):
+            with self.assertRaises(ValueError):
+                concept_direction_probe(
+                    concept,
+                    concept,
+                    calibration,
+                    probe_version="c2",
+                    layer_id=3,
+                    model=model,
+                    readout=readout,
+                )
+            with self.assertRaises(ValueError):
+                concept_direction_probe(
+                    concept,
+                    calibration[:5],
+                    calibration,
+                    probe_version="c3",
+                    layer_id=3,
+                    model={"model_id": "m"},
+                    readout=readout,
+                )
