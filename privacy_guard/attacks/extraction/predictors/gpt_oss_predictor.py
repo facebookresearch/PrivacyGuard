@@ -99,6 +99,7 @@ class GPTOSSPredictor(HuggingFacePredictor):
         for item in batch:
             if not isinstance(item, str):
                 raise Warning(f"Found non-string item in batch: {type(item)}")
+                # pyrefly: ignore [unreachable]
                 clean_batch.append(str(item) if item is not None else "")
             else:
                 # pyrefly: ignore [bad-argument-type]
