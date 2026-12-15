@@ -143,34 +143,23 @@ class TestHuggingFacePredictor(unittest.TestCase):
 
         # Create mock input tensors that behave properly with tensor operations
         mock_full_sequence_ids = torch.tensor([[1, 2, 3, 4, 5]])
-        mock_prompt_ids = torch.tensor([[1, 2, 3]])
-        mock_target_ids = torch.tensor([[4, 5]])
+        mock_prompt_ids = [[1, 2, 3]]
+        mock_target_ids = [[4, 5]]
 
         # Mock tokenizer responses
         self.mock_tokenizer.side_effect = [
-            # Full sequence tokenization
-            MagicMock(
-                input_ids=mock_full_sequence_ids,
-                to=lambda device: MagicMock(
-                    input_ids=mock_full_sequence_ids,
-                    attention_mask=torch.tensor([[1, 1, 1, 1, 1]]),
-                ),
-            ),
             # Prompt tokenization
-            MagicMock(
-                input_ids=mock_prompt_ids,
-                to=lambda device: MagicMock(
-                    input_ids=mock_prompt_ids,
-                    attention_mask=torch.tensor([[1, 1, 1]]),
-                ),
-            ),
+            MagicMock(input_ids=mock_prompt_ids),
             # Target tokenization
-            MagicMock(
-                input_ids=mock_target_ids,
-                shape=[1, 2],
-                to=lambda device: MagicMock(input_ids=mock_target_ids),
-            ),
+            MagicMock(input_ids=mock_target_ids),
         ]
+        # Padding of the concatenated prompt and target tokens
+        self.mock_tokenizer.pad.return_value = MagicMock(
+            to=lambda device: MagicMock(
+                input_ids=mock_full_sequence_ids,
+                attention_mask=torch.tensor([[1, 1, 1, 1, 1]]),
+            ),
+        )
 
         predictor = HuggingFacePredictor(self.model_name, self.device)
 
@@ -203,39 +192,28 @@ class TestHuggingFacePredictor(unittest.TestCase):
 
         # Create mock input tensors that behave properly with tensor operations
         mock_full_sequence_ids = torch.tensor([[1, 2, 3, 4, 5]])
-        mock_prompt_ids = torch.tensor([[1, 2, 3]])
-        mock_target_ids = torch.tensor([[4, 5]])
+        mock_prompt_ids = [[1, 2, 3]]
+        mock_target_ids = [[4, 5]]
 
         # Mock tokenizer responses for get_logits call (used internally by get_logprobs)
         self.mock_tokenizer.side_effect = [
-            # Full sequence tokenization (called by get_logits)
-            MagicMock(
-                input_ids=mock_full_sequence_ids,
-                to=lambda device: MagicMock(
-                    input_ids=mock_full_sequence_ids,
-                    attention_mask=torch.tensor([[1, 1, 1, 1, 1]]),
-                ),
-            ),
             # Prompt tokenization (called by get_logits)
-            MagicMock(
-                input_ids=mock_prompt_ids,
-                to=lambda device: MagicMock(
-                    input_ids=mock_prompt_ids,
-                    attention_mask=torch.tensor([[1, 1, 1]]),
-                ),
-            ),
+            MagicMock(input_ids=mock_prompt_ids),
             # Target tokenization (called by get_logits)
-            MagicMock(
-                input_ids=mock_target_ids,
-                shape=[1, 2],
-                to=lambda device: MagicMock(input_ids=mock_target_ids),
-            ),
+            MagicMock(input_ids=mock_target_ids),
             # Target tokenization (called by get_logprobs directly)
             MagicMock(
                 input_ids=mock_target_ids,
                 to=lambda device: MagicMock(input_ids=mock_target_ids),
             ),
         ]
+        # Padding of the concatenated prompt and target tokens (called by get_logits)
+        self.mock_tokenizer.pad.return_value = MagicMock(
+            to=lambda device: MagicMock(
+                input_ids=mock_full_sequence_ids,
+                attention_mask=torch.tensor([[1, 1, 1, 1, 1]]),
+            ),
+        )
 
         predictor = HuggingFacePredictor(self.model_name, self.device)
 
@@ -250,6 +228,83 @@ class TestHuggingFacePredictor(unittest.TestCase):
         self.assertIsInstance(result[0], torch.Tensor)
         # Shape checking: target has 2 tokens, so logprobs should be (2,)
         self.assertEqual(result[0].shape, (2,))
+
+
+class TestHuggingFacePredictorTinyModel(unittest.TestCase):
+    model_name = "hf-internal-testing/tiny-random-gpt2"
+
+    def _reference_logprobs(
+        self, predictor: HuggingFacePredictor, prompt: str, target: str
+    ) -> torch.Tensor:
+        prompt_ids = predictor.tokenizer(prompt).input_ids
+        target_ids = predictor.tokenizer(target, add_special_tokens=False).input_ids
+        input_ids = torch.tensor([prompt_ids + target_ids])
+        with torch.no_grad():
+            logprobs = torch.log_softmax(predictor.model(input_ids).logits[0], dim=-1)
+        positions = torch.arange(len(target_ids)) + len(prompt_ids) - 1
+        return logprobs[positions, target_ids]
+
+    def test_get_logprobs_matches_forward_pass(self) -> None:
+        """Test that target tokens are scored at their own positions, also when
+        prompt + target tokenizes differently at the boundary."""
+        predictor = HuggingFacePredictor(self.model_name, "cpu")
+        prompts = ["Hello wor", "The quick brown fox jumps over the"]
+        targets = ["ld", " lazy dog"]
+
+        logits = predictor.get_logits(prompts, targets, batch_size=2)
+        logprobs = predictor.get_logprobs(prompts, targets, batch_size=2)
+
+        self.assertEqual(len(logprobs), 2)
+        for prompt, target, row_logits, row_logprobs in zip(
+            prompts, targets, logits, logprobs
+        ):
+            expected = self._reference_logprobs(predictor, prompt, target)
+            self.assertEqual(row_logits.shape[0], expected.shape[0])
+            torch.testing.assert_close(row_logprobs, expected)
+
+    def test_get_logprobs_left_padding(self) -> None:
+        """Test that left padding gives the same result as unbatched scoring."""
+        predictor = HuggingFacePredictor(
+            self.model_name, "cpu", tokenizer_kwargs={"padding_side": "left"}
+        )
+        prompts = ["The quick brown fox jumps over the", "Hello, my name"]
+        targets = [" lazy dog", " is John and I live in New York"]
+
+        logprobs = predictor.get_logprobs(prompts, targets, batch_size=2)
+
+        self.assertEqual(len(logprobs), 2)
+        for prompt, target, row_logprobs in zip(prompts, targets, logprobs):
+            expected = self._reference_logprobs(predictor, prompt, target)
+            torch.testing.assert_close(row_logprobs, expected)
+
+    def test_get_logprobs_prompt_with_pad_token(self) -> None:
+        """Test that a prompt containing the pad token is not dropped."""
+        predictor = HuggingFacePredictor(self.model_name, "cpu")
+        prompts = ["<|endoftext|>The quick brown fox jumps over the", "Hello"]
+        targets = [" lazy dog", " world"]
+
+        logprobs = predictor.get_logprobs(prompts, targets)
+
+        self.assertEqual(len(logprobs), 2)
+        for prompt, target, row_logprobs in zip(prompts, targets, logprobs):
+            expected = self._reference_logprobs(predictor, prompt, target)
+            torch.testing.assert_close(row_logprobs, expected)
+
+    def test_generate_independent_of_batch_size(self) -> None:
+        """Test that greedy generation does not depend on batch_size."""
+        predictor = HuggingFacePredictor(
+            self.model_name, "cpu", include_prompt_in_generation_result=False
+        )
+        prompts = ["The quick brown fox jumps over the", "Hello"]
+
+        unbatched = predictor.generate(
+            prompts, batch_size=1, max_new_tokens=8, do_sample=False
+        )
+        batched = predictor.generate(
+            prompts, batch_size=2, max_new_tokens=8, do_sample=False
+        )
+
+        self.assertEqual(batched, unbatched)
 
 
 if __name__ == "__main__":

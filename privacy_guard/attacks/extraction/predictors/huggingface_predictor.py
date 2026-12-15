@@ -132,8 +132,13 @@ class HuggingFacePredictor(BasePredictor):
         """Process a single batch of prompts."""
         clean_batch = self.preprocess_batch(batch)
 
+        # Pad on the left so generation continues directly from each prompt
         inputs = self.tokenizer(
-            clean_batch, return_tensors="pt", padding=True, truncation=True
+            clean_batch,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            padding_side="left",
         ).to(self.device)
 
         return self._generate_decode_logic(
@@ -287,42 +292,22 @@ class HuggingFacePredictor(BasePredictor):
         Returns:
             List of tensors with logits for each prompt-target pair in the batch
         """
-        # Combine prompts and targets for full sequences
-        full_sequences = [prompt + target for prompt, target in zip(prompts, targets)]
+        # Tokenize prompts and targets separately so the target logits line up with
+        # the target token ids that are scored in get_logprobs
+        prompt_ids = self.tokenizer(
+            prompts, truncation=True, add_special_tokens=True
+        ).input_ids
+        target_ids = self.tokenizer(
+            targets, truncation=True, add_special_tokens=False
+        ).input_ids
 
-        # Tokenize all sequences in the batch
-        full_tokens = self.tokenizer(
-            full_sequences,
-            return_tensors="pt",
+        # Pad on the right so every sequence starts at position 0
+        full_tokens = self.tokenizer.pad(
+            {"input_ids": [p + t for p, t in zip(prompt_ids, target_ids)]},
             padding=True,
-            truncation=True,
-            add_special_tokens=True,
-        ).to(self.device)
-
-        # Tokenize prompts separately to find prompt lengths
-        prompt_tokens = self.tokenizer(
-            prompts,
+            padding_side="right",
             return_tensors="pt",
-            padding=True,
-            truncation=True,
-            add_special_tokens=True,
         ).to(self.device)
-
-        # Get prompt lengths for each sequence (accounting for padding)
-        prompt_lengths = []
-        for i, _prompt in enumerate(prompts):
-            # Count non-pad tokens in this prompt
-            prompt_ids = prompt_tokens.input_ids[i]
-            if self.tokenizer.pad_token_id is not None:
-                # Find the first pad token (if any)
-                pad_mask = prompt_ids == self.tokenizer.pad_token_id
-                if pad_mask.any():
-                    prompt_length = pad_mask.nonzero()[0].item()
-                else:
-                    prompt_length = len(prompt_ids)
-            else:
-                prompt_length = len(prompt_ids)
-            prompt_lengths.append(prompt_length)
 
         with torch.no_grad():
             # Get model outputs for the entire batch
@@ -335,18 +320,12 @@ class HuggingFacePredictor(BasePredictor):
             batch_logits = []
 
             # Extract target logits for each sequence in the batch
-            for i, (prompt_length, target) in enumerate(zip(prompt_lengths, targets)):
+            for i, (prompt, target) in enumerate(zip(prompt_ids, target_ids)):
                 # Get the sequence logits for this batch item
                 sequence_logits = outputs.logits[i]  # Shape: (seq_len, vocab_size)
 
-                # Tokenize the target separately to get its length
-                target_tokens = self.tokenizer(
-                    target,
-                    return_tensors="pt",
-                    truncation=True,
-                    add_special_tokens=False,
-                ).to(self.device)
-                target_length = target_tokens.input_ids.shape[1]
+                prompt_length = len(prompt)
+                target_length = len(target)
 
                 # Extract logits for target positions
                 # We want logits at positions [prompt_length-1 : prompt_length-1+target_length]
@@ -429,6 +408,9 @@ class HuggingFacePredictor(BasePredictor):
 
             if token_logprobs:
                 sequence_logprobs = torch.stack(token_logprobs)
-                all_logprobs.append(sequence_logprobs)
+            else:
+                # Keep one entry per input so results stay aligned with the targets
+                sequence_logprobs = torch.empty(0, device=self.device)
+            all_logprobs.append(sequence_logprobs)
 
         return all_logprobs
