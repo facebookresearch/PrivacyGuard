@@ -300,6 +300,11 @@ class HuggingFacePredictor(BasePredictor):
         target_ids = self.tokenizer(
             targets, truncation=True, add_special_tokens=False
         ).input_ids
+        # Keep prompt + target within the model context, as joint truncation did
+        max_length = self.tokenizer.model_max_length
+        target_ids = [
+            t[: max(max_length - len(p), 0)] for p, t in zip(prompt_ids, target_ids)
+        ]
 
         # Pad on the right so every sequence starts at position 0
         full_tokens = self.tokenizer.pad(
