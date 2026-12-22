@@ -334,6 +334,204 @@ class GlimmerAdapterTest(unittest.TestCase):
                     gather_positions(full.final_residual, bad_positions)
             with self.assertRaises(ValueError):
                 position_ids_from_attention_mask(torch.tensor([[1, -1]]))
+        with self.subTest("early_exit_stop_after_layer"):
+            full_all = adapter.forward_capture(
+                batch_ids, layers=[-1, 0, 1, 2], compute_logits=False
+            )
+            # Track which blocks actually execute to prove later blocks are skipped.
+            executed: list[int] = []
+            handles = [
+                adapter._layers[i].register_forward_hook(
+                    lambda _m, _inp, _out, idx=i: executed.append(idx)
+                )
+                for i in range(adapter.num_layers)
+            ]
+            try:
+                early = adapter.forward_capture(
+                    batch_ids,
+                    layers=[-1, 0, 2],
+                    compute_logits=False,
+                    stop_after_layer=2,
+                )
+                self.assertEqual(executed, [0, 1, 2])
+                self.assertIsNone(early.logits)
+                self.assertTrue(
+                    torch.equal(early.final_residual, full_all.residuals[2])
+                )
+                for layer in (-1, 0, 2):
+                    self.assertTrue(
+                        torch.equal(early.residuals[layer], full_all.residuals[layer])
+                    )
+                # Batched left-padded attention_mask + capture_positions + early exit.
+                pad_mask = torch.tensor(
+                    [[1] * SEQ_LEN, [0, 0, 0] + [1] * (SEQ_LEN - 3)], dtype=torch.long
+                )
+                full_pad = adapter.forward_capture(
+                    batch_ids,
+                    layers=[2],
+                    compute_logits=False,
+                    attention_mask=pad_mask,
+                    capture_positions=[-1],
+                )
+                executed.clear()
+                early_pad = adapter.forward_capture(
+                    batch_ids,
+                    layers=[2],
+                    compute_logits=False,
+                    attention_mask=pad_mask,
+                    capture_positions=[-1],
+                    stop_after_layer=2,
+                )
+                self.assertEqual(executed, [0, 1, 2])
+                self.assertTrue(
+                    torch.equal(early_pad.residuals[2], full_pad.residuals[2])
+                )
+                # Embedding-only early exit (-1) runs zero decoder blocks, supports
+                # overrides, capture_positions, requires_grad, and default layers=None.
+                executed.clear()
+                emb_only = adapter.forward_capture(
+                    batch_ids,
+                    layers=[-1],
+                    compute_logits=False,
+                    overrides={-1: lambda h: h * 0.5},
+                    capture_positions=[-1],
+                    stop_after_layer=-1,
+                )
+                self.assertEqual(executed, [])
+                self.assertTrue(
+                    torch.equal(emb_only.final_residual, full_all.residuals[-1] * 0.5)
+                )
+                self.assertTrue(
+                    torch.equal(
+                        emb_only.residuals[-1],
+                        full_all.residuals[-1][:, [-1], :] * 0.5,
+                    )
+                )
+                emb_default = adapter.forward_capture(
+                    batch_ids, compute_logits=False, stop_after_layer=-1
+                )
+                self.assertEqual(executed, [])
+                self.assertEqual(emb_default.residuals, {})
+                self.assertTrue(
+                    torch.equal(emb_default.final_residual, full_all.residuals[-1])
+                )
+                grad_emb = adapter.forward_capture(
+                    ids,
+                    layers=[-1],
+                    requires_grad=True,
+                    compute_logits=False,
+                    stop_after_layer=-1,
+                )
+                (g_e,) = torch.autograd.grad(
+                    grad_emb.final_residual.sum(), [grad_emb.residuals[-1]]
+                )
+                self.assertGreater(float(g_e.abs().max()), 0.0)
+                # Boundary values 0 and num_layers - 1, plus split-pass resume_from parity.
+                executed.clear()
+                stop0 = adapter.forward_capture(
+                    batch_ids, layers=[0], compute_logits=False, stop_after_layer=0
+                )
+                self.assertEqual(executed, [0])
+                self.assertTrue(torch.equal(stop0.residuals[0], full_all.residuals[0]))
+                executed.clear()
+                stop_last = adapter.forward_capture(
+                    batch_ids,
+                    layers=[adapter.num_layers - 1],
+                    compute_logits=False,
+                    stop_after_layer=adapter.num_layers - 1,
+                )
+                self.assertEqual(executed, list(range(adapter.num_layers)))
+                self.assertTrue(
+                    torch.equal(stop_last.final_residual, full.final_residual)
+                )
+                for split_k, early_res in (
+                    (-1, emb_default.final_residual),
+                    (2, early.final_residual),
+                ):
+                    _, resumed_logits = adapter.resume_from(split_k, early_res)
+                    assert resumed_logits is not None
+                    self.assertTrue(torch.equal(resumed_logits, full.logits))
+                # Default layers=None with stop_after_layer captures 0..stop_after_layer.
+                executed.clear()
+                default_layers = adapter.forward_capture(
+                    batch_ids, compute_logits=False, stop_after_layer=1
+                )
+                self.assertEqual(executed, [0, 1])
+                self.assertEqual(sorted(default_layers.residuals.keys()), [0, 1])
+                # requires_grad=True works cleanly with stop_after_layer.
+                grad_early = adapter.forward_capture(
+                    ids,
+                    layers=[0],
+                    requires_grad=True,
+                    compute_logits=False,
+                    stop_after_layer=2,
+                )
+                (g0,) = torch.autograd.grad(
+                    grad_early.final_residual.sum(), [grad_early.residuals[0]]
+                )
+                self.assertGreater(float(g0.abs().max()), 0.0)
+            finally:
+                for handle in handles:
+                    handle.remove()
+            # Validation guards for stop_after_layer, layers, overrides, and mask/pos at -1.
+            for stop_val in (2, adapter.num_layers - 1):
+                with self.assertRaises(ValueError):
+                    adapter.forward_capture(
+                        batch_ids,
+                        layers=[stop_val],
+                        compute_logits=True,
+                        stop_after_layer=stop_val,
+                    )
+            with self.assertRaises(ValueError):
+                adapter.forward_capture(
+                    batch_ids, layers=[3], compute_logits=False, stop_after_layer=2
+                )
+            bad_layer_vals: list[Any] = [-2, adapter.num_layers, True, 1.5, "0"]
+            for bad_val in bad_layer_vals:
+                with self.assertRaises(ValueError, msg=f"stop={bad_val}"):
+                    adapter.forward_capture(
+                        batch_ids,
+                        layers=[-1],
+                        compute_logits=False,
+                        stop_after_layer=bad_val,
+                    )
+                with self.assertRaises(ValueError, msg=f"layer={bad_val}"):
+                    adapter.forward_capture(
+                        batch_ids,
+                        layers=[bad_val],
+                        compute_logits=False,
+                    )
+                with self.assertRaises(ValueError, msg=f"override={bad_val}"):
+                    adapter.forward_capture(
+                        batch_ids,
+                        layers=[0],
+                        compute_logits=False,
+                        overrides={bad_val: lambda h: h},
+                    )
+            with self.assertRaises(ValueError):
+                adapter.forward_capture(
+                    batch_ids,
+                    layers=[1],
+                    compute_logits=False,
+                    overrides={3: lambda h: h},
+                    stop_after_layer=2,
+                )
+            with self.assertRaises(ValueError):
+                adapter.forward_capture(
+                    batch_ids,
+                    layers=[-1],
+                    compute_logits=False,
+                    attention_mask=torch.full((2, SEQ_LEN), -1, dtype=torch.long),
+                    stop_after_layer=-1,
+                )
+            with self.assertRaises(ValueError):
+                adapter.forward_capture(
+                    batch_ids,
+                    layers=[-1],
+                    compute_logits=False,
+                    position_ids=torch.full((2, SEQ_LEN), -1, dtype=torch.long),
+                    stop_after_layer=-1,
+                )
 
     def test_gradients_match_finite_differences(self) -> None:
         adapter = _tiny_adapter()
