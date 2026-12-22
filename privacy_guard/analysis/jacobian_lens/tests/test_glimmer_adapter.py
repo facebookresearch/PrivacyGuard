@@ -16,14 +16,17 @@ import tempfile
 import unittest
 from collections.abc import Sequence
 from types import MappingProxyType
+from typing import Any
 
 import torch
 import transformers
 from privacy_guard.analysis.jacobian_lens.glimmer_adapter import (
     build_identity,
     cache_argument_name,
+    gather_positions,
     GlimmerAdapter,
     hash_checkpoint_dir,
+    position_ids_from_attention_mask,
     sha256_file,
 )
 from privacy_guard.analysis.jacobian_lens.model_numerics import (
@@ -139,6 +142,198 @@ class GlimmerAdapterTest(unittest.TestCase):
         with self.subTest("rejects_multimodal_tokens"):
             with self.assertRaises(ValueError):
                 adapter.embed(torch.tensor([[5, 120]]))
+        with self.subTest("batched_left_padded_attention_mask_parity"):
+            short_ids = ids[:, :5]
+            long_ids = torch.randint(
+                3, 110, (1, SEQ_LEN), generator=torch.Generator().manual_seed(2)
+            )
+            pad_len = SEQ_LEN - short_ids.shape[1]
+            pad_id = 0
+            padded_short = torch.cat(
+                [torch.full((1, pad_len), pad_id, dtype=short_ids.dtype), short_ids],
+                dim=1,
+            )
+            batch_ids = torch.cat([padded_short, long_ids], dim=0)
+            attention_mask = torch.tensor(
+                [[0] * pad_len + [1] * short_ids.shape[1], [1] * SEQ_LEN],
+                dtype=torch.long,
+            )
+            pos_ids = position_ids_from_attention_mask(attention_mask)
+            self.assertEqual(pos_ids[0].tolist(), [0, 0, 0, 0, 0, 1, 2, 3, 4])
+            self.assertEqual(pos_ids[1].tolist(), list(range(SEQ_LEN)))
+            batched = adapter.forward_capture(
+                batch_ids, layers=[0, 2, 4], attention_mask=attention_mask
+            )
+            native_batched = adapter.native_logits(
+                batch_ids, attention_mask=attention_mask
+            )
+            assert batched.logits is not None
+            self.assertTrue(torch.equal(batched.logits, native_batched))
+            unpadded_short = adapter.forward_capture(short_ids, layers=[0, 2, 4])
+            unpadded_long = adapter.forward_capture(long_ids, layers=[0, 2, 4])
+            assert unpadded_short.logits is not None
+            assert unpadded_long.logits is not None
+            torch.testing.assert_close(
+                batched.logits[0, pad_len:],
+                unpadded_short.logits[0],
+                atol=1e-11,
+                rtol=1e-11,
+            )
+            torch.testing.assert_close(
+                batched.logits[1], unpadded_long.logits[0], atol=1e-11, rtol=1e-11
+            )
+            for layer in (0, 2, 4):
+                torch.testing.assert_close(
+                    batched.residuals[layer][0, pad_len:],
+                    unpadded_short.residuals[layer][0],
+                    atol=1e-11,
+                    rtol=1e-11,
+                )
+            _, resumed = adapter.resume_from(
+                2, batched.residuals[2], attention_mask=attention_mask
+            )
+            assert resumed is not None
+            torch.testing.assert_close(resumed, native_batched, atol=1e-11, rtol=1e-11)
+            # Bool attention mask and explicit [1, T] / [B, T] position_ids parity.
+            bool_mask = attention_mask.bool()
+            self.assertTrue(
+                torch.equal(
+                    position_ids_from_attention_mask(bool_mask),
+                    pos_ids,
+                )
+            )
+            pos_1t = torch.arange(SEQ_LEN, dtype=torch.long).unsqueeze(0) + 3
+            cap_pos1 = adapter.forward_capture(
+                batch_ids, layers=[4], position_ids=pos_1t
+            )
+            nat_pos1 = adapter.native_logits(batch_ids, position_ids=pos_1t)
+            assert cap_pos1.logits is not None
+            self.assertTrue(torch.equal(cap_pos1.logits, nat_pos1))
+            # All-zeros attention_mask stays valid without negative positions.
+            zero_mask = torch.zeros((1, SEQ_LEN), dtype=torch.long)
+            self.assertEqual(
+                position_ids_from_attention_mask(zero_mask)[0].tolist(), [0] * SEQ_LEN
+            )
+            # Validation guards on attention_mask and position_ids.
+            for bad_mask in (
+                torch.tensor([[1.0, float("nan")] + [1.0] * (SEQ_LEN - 2)]),
+                torch.tensor([[0.0, -1e9] + [0.0] * (SEQ_LEN - 2)]),
+                torch.ones((1, SEQ_LEN - 1), dtype=torch.long),
+            ):
+                with self.assertRaises(ValueError):
+                    adapter.forward_capture(
+                        ids, layers=[4], attention_mask=bad_mask, position_ids=pos_1t
+                    )
+            for bad_pos in (
+                torch.arange(SEQ_LEN, dtype=torch.float32).unsqueeze(0),
+                torch.ones((1, SEQ_LEN), dtype=torch.bool),
+                torch.tensor([[-1, *range(SEQ_LEN - 1)]], dtype=torch.long),
+                torch.zeros((3, SEQ_LEN), dtype=torch.long),
+            ):
+                with self.assertRaises(ValueError):
+                    adapter.forward_capture(batch_ids, layers=[4], position_ids=bad_pos)
+        with self.subTest("readout_and_capture_positions"):
+            batch_ids = torch.cat([ids, ids.flip(1)], dim=0)
+            full = adapter.forward_capture(batch_ids, layers=[-1, 1, 4])
+            assert full.logits is not None
+            # 1D shared readout & capture positions (with negative index).
+            sliced_1d = adapter.forward_capture(
+                batch_ids,
+                layers=[-1, 1, 4],
+                readout_positions=[2, -1],
+                capture_positions=[2, -1],
+            )
+            assert sliced_1d.logits is not None
+            self.assertEqual(tuple(sliced_1d.logits.shape), (2, 2, adapter.vocab_size))
+            torch.testing.assert_close(
+                sliced_1d.logits,
+                full.logits[:, [2, SEQ_LEN - 1], :],
+                atol=1e-12,
+                rtol=1e-12,
+            )
+            for layer in (-1, 1, 4):
+                self.assertEqual(
+                    tuple(sliced_1d.residuals[layer].shape), (2, 2, adapter.d_model)
+                )
+                self.assertTrue(
+                    torch.equal(
+                        sliced_1d.residuals[layer],
+                        full.residuals[layer][:, [2, SEQ_LEN - 1], :],
+                    )
+                )
+            # 2D per-example readout positions (e.g. Turn-0 prompt end & Turn-1 prefix end).
+            pos_2d = torch.tensor([[1, -1], [3, 6]])
+            sliced_2d = adapter.forward_capture(
+                batch_ids,
+                layers=[4],
+                readout_positions=pos_2d,
+                capture_positions=pos_2d,
+            )
+            assert sliced_2d.logits is not None
+            expected_2d = gather_positions(full.logits, pos_2d)
+            torch.testing.assert_close(
+                sliced_2d.logits, expected_2d, atol=1e-12, rtol=1e-12
+            )
+            # Direct head_at_positions, readout_positions with requires_grad, and overrides with capture_positions.
+            direct_pos = adapter.head_at_positions(full.final_residual, pos_2d)
+            torch.testing.assert_close(direct_pos, expected_2d, atol=1e-12, rtol=1e-12)
+            grad_pos = adapter.forward_capture(
+                ids, layers=[2], requires_grad=True, readout_positions=[-1]
+            )
+            assert grad_pos.logits is not None
+            (g_emb,) = torch.autograd.grad(
+                grad_pos.logits[0, 0, 0], [grad_pos.residuals[2]]
+            )
+            self.assertGreater(float(g_emb.abs().max()), 0.0)
+            ov_cap = adapter.forward_capture(
+                ids,
+                layers=[-1, 1],
+                overrides={-1: lambda h: h * 0.5, 1: lambda h: h + 1.0},
+                capture_positions=[-1],
+            )
+            self.assertEqual(tuple(ov_cap.residuals[-1].shape), (1, 1, adapter.d_model))
+            self.assertEqual(tuple(ov_cap.residuals[1].shape), (1, 1, adapter.d_model))
+            fp32_pos = adapter.head_fp32_at_positions(full.final_residual, pos_2d)
+            self.assertEqual(tuple(fp32_pos.shape), (2, 2, adapter.vocab_size))
+            torch.testing.assert_close(
+                fp32_pos,
+                gather_positions(adapter.head_fp32(full.final_residual), pos_2d),
+                atol=1e-11,
+                rtol=1e-11,
+            )
+            _, resumed_pos = adapter.resume_from(
+                1, full.residuals[1], readout_positions=pos_2d
+            )
+            assert resumed_pos is not None
+            torch.testing.assert_close(resumed_pos, expected_2d, atol=1e-12, rtol=1e-12)
+            # Validation guards.
+            with self.assertRaises(ValueError):
+                adapter.forward_capture(
+                    batch_ids, layers=[1], requires_grad=True, capture_positions=[-1]
+                )
+            with self.assertRaises(ValueError):
+                adapter.forward_capture(
+                    batch_ids, layers=[1], compute_logits=False, readout_positions=[-1]
+                )
+            with self.assertRaises(ValueError):
+                adapter.resume_from(
+                    1, full.residuals[1], compute_logits=False, readout_positions=[-1]
+                )
+            bad_positions_list: list[Any] = [
+                [SEQ_LEN],
+                [-SEQ_LEN - 1],
+                [],
+                [True, False],
+                [1.5],
+                torch.tensor([1 + 0j]),
+                torch.tensor([[0], [1], [2]]),
+                torch.zeros((2, 1, 1), dtype=torch.long),
+            ]
+            for bad_positions in bad_positions_list:
+                with self.assertRaises(ValueError, msg=str(bad_positions)):
+                    gather_positions(full.final_residual, bad_positions)
+            with self.assertRaises(ValueError):
+                position_ids_from_attention_mask(torch.tensor([[1, -1]]))
 
     def test_gradients_match_finite_differences(self) -> None:
         adapter = _tiny_adapter()
