@@ -10,8 +10,10 @@
 # limitations under the License.
 """Muse Glimmer J-lens preview pipeline (optional, experimental).
 
-Target: the pinned ``meta-models/Muse-Glimmer-30B`` main BF16 checkpoint,
-loaded with :func:`glimmer_loading.load_glimmer_adapter`. Subcommands:
+Targets the pinned ``meta-models/Muse-Glimmer-30B`` (default) and
+``meta-models/Muse-Glimmer-1.5-30B`` (``--model muse_glimmer_1_5_30b``) main
+BF16 checkpoints, loaded with :func:`glimmer_loading.load_glimmer_adapter`.
+Subcommands:
 
 * ``measure``: one calibration prompt; forward time, row-VJP seconds and peak
   GPU memory for a single source layer and for all layers.
@@ -45,7 +47,7 @@ import platform
 import shlex
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from typing import Any
 
@@ -54,7 +56,12 @@ import torch
 import transformers
 from privacy_guard.analysis.jacobian_lens import calibration_corpus as corpus
 from privacy_guard.analysis.jacobian_lens.glimmer_adapter import GlimmerAdapter
-from privacy_guard.analysis.jacobian_lens.glimmer_loading import load_glimmer_adapter
+from privacy_guard.analysis.jacobian_lens.glimmer_loading import (
+    DEFAULT_GLIMMER_MODEL,
+    GLIMMER_CHECKPOINTS,
+    load_glimmer_adapter,
+    resolve_glimmer_checkpoint,
+)
 from privacy_guard.analysis.jacobian_lens.lens_fitting import (
     fit,
     JacobianLens,
@@ -264,7 +271,10 @@ def code_record(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def load(args: argparse.Namespace) -> tuple[GlimmerAdapter, Glue, dict[str, Any]]:
-    adapter, report = load_glimmer_adapter(args.checkpoint_dir, device=args.device)
+    model_name = getattr(args, "model", None) or DEFAULT_GLIMMER_MODEL
+    adapter, report = load_glimmer_adapter(
+        args.checkpoint_dir, device=args.device, model=model_name
+    )
     identity = adapter.identity().to_dict()
     tokenizer: Any = adapter.tokenizer
     if tokenizer.bos_token_id is None:
@@ -517,6 +527,18 @@ def cmd_merge(args: argparse.Namespace) -> None:
         with open(path) as handle:
             manifests.append(json.load(handle))
     _check_shard_coverage(manifests)
+    model_name = getattr(args, "model", None)
+    if model_name is not None:
+        spec = resolve_glimmer_checkpoint(model_name)
+        shard_identity = manifests[0]["model_identity"]
+        if (
+            shard_identity.get("repo_id") != spec.repo_id
+            or shard_identity.get("revision_sha") != spec.revision_sha
+        ):
+            raise ValueError(
+                f"shard manifests target {shard_identity.get('repo_id')!r}@"
+                f"{shard_identity.get('revision_sha')!r}, not --model {model_name!r}"
+            )
     lenses = []
     for lens_path, manifest in zip(args.shard_lenses, manifests, strict=True):
         if _sha256(lens_path) != manifest["fit"]["extra"]["lens_file_sha256"]:
@@ -592,7 +614,9 @@ def _cached_sha256(path: str) -> str:
 
 
 def lens_record(
-    args: argparse.Namespace, lens: JacobianLens | None
+    args: argparse.Namespace,
+    lens: JacobianLens | None,
+    model_identity: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if lens is None:
         return None
@@ -613,6 +637,14 @@ def lens_record(
             raise ValueError(
                 f"{args.lens} is not the lens recorded in {args.fit_manifest}"
             )
+        if model_identity is not None:
+            fit_id = [fitted["model_identity"].get(k) for k in _CHECKPOINT_FIELDS]
+            run_id = [model_identity.get(k) for k in _CHECKPOINT_FIELDS]
+            if fit_id != run_id:
+                raise ValueError(
+                    f"fit manifest {args.fit_manifest} was fitted on a different "
+                    "checkpoint than the loaded model"
+                )
         record["corpus_sha256"] = fitted["corpus"]["corpus_sha256"]
         record["fit_manifest_sha256"] = _cached_sha256(args.fit_manifest)
     return record
@@ -712,7 +744,7 @@ def provenance(
         score_definition=SCORE_DEFINITION,
         run_kind=run_kind,
         model_role=model_role,
-        lens=lens_record(args, lens),
+        lens=lens_record(args, lens, model_identity=identity),
         actual_output_scores="native bf16 forward logits",
     )
 
@@ -964,7 +996,7 @@ def cmd_evaluate(
             "model_identity": identity,
             "environment": environment(args),
             "code": code_record(args),
-            "lens": lens_record(args, lens),
+            "lens": lens_record(args, lens, model_identity=identity),
             "source_files": files,
             "heldout_selection": {"start": args.heldout_start, "count": args.heldout},
             "heldout_prompt_sha256": [corpus.sha256_text(t) for t in texts],
@@ -981,6 +1013,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "command", choices=["measure", "fit", "run", "merge", "evaluate"]
     )
     parser.add_argument("--checkpoint-dir", required=True)
+    parser.add_argument(
+        "--model",
+        default=None,
+        choices=sorted(GLIMMER_CHECKPOINTS),
+        help="pinned Muse Glimmer checkpoint preset (defaults to muse_glimmer_30b)",
+    )
     parser.add_argument("--device", default="cuda", help="device_map for loading")
     parser.add_argument(
         "--out-dir", required=True, help="receipts and manifests (no tensors)"

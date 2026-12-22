@@ -15,6 +15,7 @@ import os
 import tempfile
 import unittest
 from collections.abc import Sequence
+from types import MappingProxyType
 
 import torch
 import transformers
@@ -22,6 +23,7 @@ from privacy_guard.analysis.jacobian_lens.glimmer_adapter import (
     build_identity,
     cache_argument_name,
     GlimmerAdapter,
+    hash_checkpoint_dir,
     sha256_file,
 )
 from privacy_guard.analysis.jacobian_lens.model_numerics import (
@@ -265,3 +267,132 @@ class GlimmerAdapterTest(unittest.TestCase):
             rows = compute_profile(adapter, seq_len=6, batch_sizes=[1, 3])
             self.assertEqual([row["status"] for row in rows], ["ok", "ok"])
             self.assertTrue(all(row["vjp_grads_finite"] for row in rows))
+        with self.subTest("glimmer_checkpoint_registry"):
+            assert glimmer_loading is not None
+            assert glimmer_numerics is not None
+            v1 = glimmer_loading.resolve_glimmer_checkpoint("muse_glimmer_30b")
+            v15 = glimmer_loading.resolve_glimmer_checkpoint("muse_glimmer_1_5_30b")
+            self.assertEqual(
+                glimmer_loading.resolve_glimmer_checkpoint(v15.repo_id), v15
+            )
+            self.assertEqual(v1.repo_id, glimmer_loading.GLIMMER_REPO_ID)
+            self.assertEqual(v15.repo_id, glimmer_loading.GLIMMER_1_5_REPO_ID)
+            self.assertEqual(v15.revision_sha, glimmer_loading.GLIMMER_1_5_REVISION_SHA)
+            self.assertEqual(len(v15.shard_sha256), 12)
+            self.assertTrue(all(len(h) == 64 for h in v15.shard_sha256.values()))
+            with self.assertRaises(ValueError):
+                glimmer_loading.resolve_glimmer_checkpoint("unknown_model")
+            # Default (all None) resolves to Glimmer 1.0.
+            s_def, r_def, repo_def = glimmer_loading._resolve_load_identity(
+                None, None, None, None
+            )
+            self.assertEqual(
+                (dict(s_def), r_def, repo_def),
+                (dict(v1.shard_sha256), v1.revision_sha, v1.repo_id),
+            )
+            # Preset by name or registered repo_id resolves cleanly.
+            shards, rev, repo = glimmer_loading._resolve_load_identity(
+                None, None, None, "muse_glimmer_1_5_30b"
+            )
+            self.assertEqual(
+                (dict(shards), rev, repo),
+                (dict(v15.shard_sha256), v15.revision_sha, v15.repo_id),
+            )
+            shards_by_repo, rev_by_repo, repo_by_repo = (
+                glimmer_loading._resolve_load_identity(None, None, v15.repo_id, None)
+            )
+            self.assertEqual(
+                (dict(shards_by_repo), rev_by_repo, repo_by_repo),
+                (dict(v15.shard_sha256), v15.revision_sha, v15.repo_id),
+            )
+            # Passing registered shard hashes or revision alone also resolves cleanly.
+            for expected_spec, call_args in (
+                (v1, (glimmer_loading.GLIMMER_SHARD_SHA256, None, None, None)),
+                (v15, (glimmer_loading.GLIMMER_1_5_SHARD_SHA256, None, None, None)),
+                (v15, (None, v15.revision_sha, None, None)),
+                (
+                    v15,
+                    (glimmer_loading.GLIMMER_1_5_SHARD_SHA256, None, v15.repo_id, None),
+                ),
+            ):
+                s_got, r_got, repo_got = glimmer_loading._resolve_load_identity(
+                    *call_args
+                )
+                self.assertEqual(
+                    (dict(s_got), r_got, repo_got),
+                    (
+                        dict(expected_spec.shard_sha256),
+                        expected_spec.revision_sha,
+                        expected_spec.repo_id,
+                    ),
+                )
+            # Complete custom 3-tuple override succeeds.
+            custom_shards = {"model.safetensors": "a" * 64}
+            self.assertEqual(
+                glimmer_loading._resolve_load_identity(
+                    custom_shards, "b" * 40, "org/custom", None
+                ),
+                (custom_shards, "b" * 40, "org/custom"),
+            )
+            # Partial unknown overrides and conflicting pairs raise ValueError.
+            bad_identity_cases = [
+                (custom_shards, None, None, None),
+                (None, "b" * 40, None, None),
+                (None, None, "org/unregistered", None),
+                (custom_shards, None, v15.repo_id, None),
+                (glimmer_loading.GLIMMER_1_5_SHARD_SHA256, None, v1.repo_id, None),
+                (None, None, v1.repo_id, "muse_glimmer_1_5_30b"),
+                (None, v1.revision_sha, None, "muse_glimmer_1_5_30b"),
+                (custom_shards, None, None, "muse_glimmer_1_5_30b"),
+            ]
+            for bad_args in bad_identity_cases:
+                with self.assertRaises(ValueError, msg=str(bad_args)):
+                    glimmer_loading._resolve_load_identity(*bad_args)
+            parsed_default = glimmer_numerics._parse_args(
+                ["--checkpoint_dir=/tmp/c", "--output=/tmp/o.json"]
+            )
+            self.assertIsNone(parsed_default.model)
+            self.assertIsNone(parsed_default.repo_id)
+            self.assertIsNone(parsed_default.revision_sha)
+            parsed_15 = glimmer_numerics._parse_args(
+                [
+                    "--checkpoint_dir=/tmp/c",
+                    "--output=/tmp/o.json",
+                    "--model=muse_glimmer_1_5_30b",
+                ]
+            )
+            self.assertEqual(parsed_15.model, "muse_glimmer_1_5_30b")
+            self.assertIsNone(parsed_15.repo_id)
+            self.assertIsNone(parsed_15.revision_sha)
+        with self.subTest("parallel_shard_hashing_and_verify"):
+            assert glimmer_loading is not None
+            with tempfile.TemporaryDirectory() as tmp:
+                expected = {}
+                for i in range(1, 5):
+                    name = f"model-0000{i}-of-00004.safetensors"
+                    payload = f"shard-{i}".encode()
+                    with open(os.path.join(tmp, name), "wb") as handle:
+                        handle.write(payload)
+                    expected[name] = hashlib.sha256(payload).hexdigest()
+                serial = hash_checkpoint_dir(tmp, max_workers=1)
+                default_parallel = hash_checkpoint_dir(tmp)
+                parallel = hash_checkpoint_dir(tmp, max_workers=4)
+                self.assertEqual(serial, expected)
+                self.assertEqual(default_parallel, expected)
+                self.assertEqual(parallel, expected)
+                self.assertEqual(list(parallel.keys()), sorted(expected.keys()))
+                self.assertEqual(
+                    glimmer_loading.verify_shards(
+                        tmp, MappingProxyType(expected), max_hash_workers=2
+                    ),
+                    expected,
+                )
+                with self.assertRaises(ValueError):
+                    glimmer_loading.verify_shards(
+                        tmp, {**expected, "model-00001-of-00004.safetensors": "0" * 64}
+                    )
+                with self.assertRaises(ValueError):
+                    hash_checkpoint_dir(tmp, max_workers=0)
+                os.mkdir(os.path.join(tmp, "model-00005-of-00005.safetensors"))
+                with self.assertRaises(IsADirectoryError):
+                    hash_checkpoint_dir(tmp, max_workers=4)

@@ -41,9 +41,9 @@ Its success rule, band, strengths and controls are fixed in
 
 | Item | Value |
 |---|---|
-| Model | `meta-models/Muse-Glimmer-30B`, main BF16 checkpoint (not the `-assistant` drafter), https://huggingface.co/meta-models/Muse-Glimmer-30B |
-| Revision | `1297fd7dfeac4598948a5d15886968435c81c2b7` (model card license: Apache-2.0) |
-| Shard SHA-256 | `model-00001-of-00002.safetensors` `8eef61530e1283642c77ce2e6721feb5c6f348fa055c00e90f2844a136372694`; `model-00002-of-00002.safetensors` `b58cc2144ba1ba1af4420f67f4ca3ced7f09298510b80464cc75018a0be14381` |
+| Model | `meta-models/Muse-Glimmer-30B` (default) and `meta-models/Muse-Glimmer-1.5-30B` (`--model muse_glimmer_1_5_30b`), main BF16 checkpoints (not `-assistant` drafters), https://huggingface.co/meta-models/Muse-Glimmer-30B and https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B |
+| Revision | Glimmer 1.0: `1297fd7dfeac4598948a5d15886968435c81c2b7`; Glimmer 1.5: `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa` (both Apache-2.0) |
+| Shard SHA-256 | Glimmer 1.0 (2 shards): `model-00001-of-00002.safetensors` `8eef61530e1283642c77ce2e6721feb5c6f348fa055c00e90f2844a136372694`; `model-00002-of-00002.safetensors` `b58cc2144ba1ba1af4420f67f4ca3ced7f09298510b80464cc75018a0be14381`. Glimmer 1.5 (12 shards): pinned in `GLIMMER_1_5_SHARD_SHA256` (`glimmer_loading.py`) |
 | Tokenizer SHA-256 | `tokenizer.json` `c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d` |
 | Model code | `transformers==5.19.0` (`muse_glimmer`); native head `20 * tanh(lm_head(final_norm(h)) * 0.19611613513818404 / 20)`, untied `lm_head` |
 | Method reference | `anthropics/jacobian-lens` @ `581d398613e5602a5af361e1c34d3a92ea82ba8e` |
@@ -72,6 +72,8 @@ git clone https://github.com/facebookresearch/PrivacyGuard.git && cd PrivacyGuar
 # versions, or other GPUs, can change scores slightly.
 pip install -e ".[jacobian_lens]" "transformers==5.19.0"
 hf download meta-models/Muse-Glimmer-30B --revision 1297fd7dfeac4598948a5d15886968435c81c2b7 --local-dir CKPT
+# Or for Muse Glimmer 1.5 (pass --model muse_glimmer_1_5_30b to the commands below):
+# hf download meta-models/Muse-Glimmer-1.5-30B --revision 4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa --local-dir CKPT
 hf download Salesforce/wikitext --repo-type dataset --revision b08601e04326c79dfdd32d625aee71d232d685c3 \
   --include "wikitext-103-raw-v1/train-00000-of-00002.parquet" --local-dir WIKITEXT
 
@@ -182,8 +184,9 @@ requests: no remote scripts, styles, fonts or model calls.
 
 - Method and reference estimator: Anthropic, `anthropics/jacobian-lens` (Apache License
   2.0), pinned at the commit above; `lens_fitting.py` adapts its estimator and says so.
-- Model: Meta, `meta-models/Muse-Glimmer-30B` (Apache License 2.0 per its model card,
-  with its usage policy); weights are downloaded by the user and never redistributed here.
+- Models: Meta, `meta-models/Muse-Glimmer-30B` and `meta-models/Muse-Glimmer-1.5-30B`
+  (Apache License 2.0 per their model cards, with their usage policies); weights are
+  downloaded by the user and never redistributed here.
 - Model implementation: Hugging Face Transformers 5.19.0 (Apache License 2.0).
 - Calibration text: WikiText-103 (Creative Commons Attribution-ShareAlike); only hashes
   and lengths of the selected records appear in manifests.
