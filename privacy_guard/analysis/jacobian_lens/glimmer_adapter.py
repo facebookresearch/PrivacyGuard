@@ -149,6 +149,99 @@ def cache_argument_name(function: Callable[..., object]) -> str | None:
     return None
 
 
+_INTEGER_DTYPES: tuple[torch.dtype, ...] = (
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
+
+
+def _validate_attention_mask(attention_mask: torch.Tensor) -> None:
+    if attention_mask.dim() != 2:
+        raise ValueError(
+            f"attention_mask must be [batch, seq], got {tuple(attention_mask.shape)}"
+        )
+    if (
+        attention_mask.dtype != torch.bool
+        and attention_mask.dtype not in _INTEGER_DTYPES
+    ):
+        raise ValueError(
+            f"attention_mask must be bool or integer, got {attention_mask.dtype}"
+        )
+    if attention_mask.dtype != torch.bool and bool((attention_mask < 0).any()):
+        raise ValueError("attention_mask entries must be non-negative")
+
+
+def position_ids_from_attention_mask(attention_mask: torch.Tensor) -> torch.Tensor:
+    """Derive 2D causal ``position_ids`` from a 2D ``[B, T]`` attention mask.
+
+    Real (non-zero) tokens receive contiguous 0-based positions per sequence,
+    so left-padded batches keep the same RoPE positions as unpadded B=1 runs.
+    """
+    _validate_attention_mask(attention_mask)
+    return (attention_mask.ne(0).long().cumsum(dim=-1) - 1).clamp_min(0)
+
+
+def normalize_positions(
+    positions: Sequence[int] | torch.Tensor,
+    batch_size: int,
+    seq_len: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Validate and expand 1D ``[P]`` or 2D ``[B, P]`` readout indices to ``[B, P]``."""
+    if isinstance(positions, torch.Tensor):
+        if positions.dtype not in _INTEGER_DTYPES:
+            raise ValueError(
+                f"positions must be integer indices, got {positions.dtype}"
+            )
+        pos = positions.to(device=device, dtype=torch.long)
+    else:
+        raw = list(positions)
+        if not all(
+            isinstance(item, int) and not isinstance(item, bool) for item in raw
+        ):
+            raise ValueError(
+                "positions sequence elements must be ints (not bool/float)"
+            )
+        pos = torch.tensor(raw, device=device, dtype=torch.long)
+    if pos.dim() == 1:
+        if pos.numel() == 0:
+            raise ValueError("positions must be non-empty")
+        pos = pos.unsqueeze(0).expand(batch_size, -1)
+    elif pos.dim() == 2:
+        if pos.shape[0] != batch_size or pos.shape[1] == 0:
+            raise ValueError(
+                f"2D positions must have shape [{batch_size}, P>=1], got {tuple(pos.shape)}"
+            )
+    else:
+        raise ValueError(
+            f"positions must be 1D [P] or 2D [B, P], got shape {tuple(pos.shape)}"
+        )
+    if bool(((pos < -seq_len) | (pos >= seq_len)).any()):
+        raise ValueError(
+            f"position index out of range for seq_len={seq_len}: "
+            f"[{int(pos.min())}, {int(pos.max())}]"
+        )
+    return torch.where(pos < 0, pos + seq_len, pos)
+
+
+def gather_positions(
+    hidden: torch.Tensor,
+    positions: Sequence[int] | torch.Tensor,
+) -> torch.Tensor:
+    """Slice ``[B, T, D]`` residuals to ``[B, P, D]`` at 1D ``[P]`` or 2D ``[B, P]`` indices."""
+    if hidden.dim() != 3:
+        raise ValueError(
+            f"hidden must be [batch, seq, d_model], got {tuple(hidden.shape)}"
+        )
+    batch_size, seq_len, d_model = hidden.shape
+    pos = normalize_positions(positions, batch_size, seq_len, hidden.device)
+    index = pos.unsqueeze(-1).expand(-1, -1, d_model)
+    return torch.gather(hidden, dim=1, index=index)
+
+
 def child_module(module: nn.Module, *names: str) -> nn.Module:
     """Follow attribute ``names`` from ``module``, checking each is a Module."""
     for name in names:
@@ -260,6 +353,23 @@ class GlimmerAdapter:
         ]
         return self._scale_and_softcap(torch.cat(parts, dim=-1))
 
+    def head_at_positions(
+        self, hidden: torch.Tensor, positions: Sequence[int] | torch.Tensor
+    ) -> torch.Tensor:
+        """Apply the native output head only at selected readout positions ``[B, P, V]``."""
+        return self.head(gather_positions(hidden, positions))
+
+    def head_fp32_at_positions(
+        self,
+        hidden: torch.Tensor,
+        positions: Sequence[int] | torch.Tensor,
+        chunk_rows: int = 32768,
+    ) -> torch.Tensor:
+        """Apply ``head_fp32`` only at selected readout positions ``[B, P, V]``."""
+        return self.head_fp32(
+            gather_positions(hidden, positions), chunk_rows=chunk_rows
+        )
+
     def raw_unembed(self, hidden: torch.Tensor) -> torch.Tensor:
         """``lm_head(norm(h))`` before output scaling and softcapping."""
         return self._lm_head(self._final_norm(hidden))
@@ -271,16 +381,62 @@ class GlimmerAdapter:
             logits = torch.tanh(logits / cap) * cap
         return logits
 
+    def _resolve_mask_and_positions(
+        self,
+        batch_size: int,
+        seq_len: int,
+        attention_mask: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        device: torch.device,
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
+        resolved_mask: torch.Tensor | None = None
+        if attention_mask is not None:
+            _validate_attention_mask(attention_mask)
+            if tuple(attention_mask.shape) != (batch_size, seq_len):
+                raise ValueError(
+                    f"attention_mask shape {tuple(attention_mask.shape)} != "
+                    f"({batch_size}, {seq_len})"
+                )
+            resolved_mask = attention_mask.to(device=device)
+        if position_ids is None:
+            if resolved_mask is not None:
+                resolved_pos = position_ids_from_attention_mask(resolved_mask)
+            else:
+                resolved_pos = torch.arange(seq_len, device=device).unsqueeze(0)
+        else:
+            if position_ids.dtype not in _INTEGER_DTYPES:
+                raise ValueError(
+                    f"position_ids must be integer indices, got {position_ids.dtype}"
+                )
+            if (
+                position_ids.dim() != 2
+                or position_ids.shape[1] != seq_len
+                or position_ids.shape[0] not in (1, batch_size)
+            ):
+                raise ValueError(
+                    f"position_ids must have shape [1|{batch_size}, {seq_len}], "
+                    f"got {tuple(position_ids.shape)}"
+                )
+            if bool((position_ids < 0).any()):
+                raise ValueError("position_ids entries must be non-negative")
+            resolved_pos = position_ids.to(device=device, dtype=torch.long)
+        return resolved_mask, resolved_pos
+
     def _block_context(
-        self, embeddings: torch.Tensor
+        self,
+        embeddings: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
     ) -> tuple[dict[str, Any], Any, torch.Tensor]:
-        seq_len = embeddings.shape[1]
-        position_ids = torch.arange(seq_len, device=embeddings.device).unsqueeze(0)
+        batch_size, seq_len = embeddings.shape[:2]
+        resolved_mask, resolved_pos = self._resolve_mask_and_positions(
+            batch_size, seq_len, attention_mask, position_ids, embeddings.device
+        )
         mask_kwargs: dict[str, Any] = {
             "config": self.text_config,
             "inputs_embeds": embeddings,
-            "attention_mask": None,
-            "position_ids": position_ids,
+            "attention_mask": resolved_mask,
+            "position_ids": resolved_pos,
         }
         cache_name = cache_argument_name(create_causal_mask)
         if cache_name is not None:
@@ -289,8 +445,8 @@ class GlimmerAdapter:
             "full_attention": create_causal_mask(**mask_kwargs),
             "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
         }
-        position_embeddings = self._rotary(embeddings, position_ids)
-        return masks, position_embeddings, position_ids
+        position_embeddings = self._rotary(embeddings, resolved_pos)
+        return masks, position_embeddings, resolved_pos
 
     def _run_blocks(
         self,
@@ -298,9 +454,14 @@ class GlimmerAdapter:
         start: int,
         capture: Iterable[int],
         overrides: Mapping[int, ResidualOverride] | None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        capture_index: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
         """Run blocks ``start..L-1`` exactly as ``MuseGlimmerTextModel.forward``."""
-        masks, position_embeddings, position_ids = self._block_context(hidden)
+        masks, position_embeddings, resolved_pos = self._block_context(
+            hidden, attention_mask=attention_mask, position_ids=position_ids
+        )
         wanted = set(capture)
         captured: dict[int, torch.Tensor] = {}
         layer_types = self.text_config.layer_types
@@ -310,12 +471,18 @@ class GlimmerAdapter:
                 hidden,
                 attention_mask=masks[layer_types[index]],
                 position_embeddings=position_embeddings if rope_theta[index] else None,
-                position_ids=position_ids,
+                position_ids=resolved_pos,
             )
             if overrides is not None and index in overrides:
                 hidden = overrides[index](hidden)
             if index in wanted:
-                captured[index] = hidden
+                captured[index] = (
+                    hidden
+                    if capture_index is None
+                    else torch.gather(
+                        hidden, dim=1, index=capture_index.to(hidden.device)
+                    )
+                )
         return hidden, captured
 
     def forward_capture(
@@ -325,6 +492,11 @@ class GlimmerAdapter:
         requires_grad: bool = False,
         compute_logits: bool = True,
         overrides: Mapping[int, ResidualOverride] | None = None,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        readout_positions: Sequence[int] | torch.Tensor | None = None,
+        capture_positions: Sequence[int] | torch.Tensor | None = None,
     ) -> ForwardCapture:
         """Forward pass returning post-block residuals for ``layers``.
 
@@ -334,7 +506,18 @@ class GlimmerAdapter:
         all in one backward pass. ``overrides`` maps a block index (or -1)
         to a function applied to that block's output before later blocks
         run; captured residuals are the post-override values.
+
+        Pass ``attention_mask`` (``[B, T]``) for left-padded batched prefill;
+        ``position_ids`` defaults to contiguous 0-based positions over real
+        tokens. Pass ``readout_positions`` (1D ``[P]`` or 2D ``[B, P]``) to
+        evaluate ``head`` only at selected positions (``[B, P, V]``), and
+        ``capture_positions`` (in no-grad mode) to slice captured layer
+        residuals to ``[B, P, D]`` immediately.
         """
+        if capture_positions is not None and requires_grad:
+            raise ValueError("capture_positions cannot be combined with requires_grad")
+        if readout_positions is not None and not compute_logits:
+            raise ValueError("readout_positions requires compute_logits=True")
         capture = list(range(self.num_layers)) if layers is None else list(layers)
         for layer in capture:
             if not EMBEDDING_LAYER <= layer < self.num_layers:
@@ -344,13 +527,39 @@ class GlimmerAdapter:
             embeddings = self.embed(input_ids)
             if requires_grad:
                 embeddings = embeddings.detach().requires_grad_(True)
+            batch_size, seq_len, d_model = embeddings.shape
+            capture_index: torch.Tensor | None = None
+            if capture_positions is not None:
+                pos = normalize_positions(
+                    capture_positions, batch_size, seq_len, embeddings.device
+                )
+                capture_index = pos.unsqueeze(-1).expand(-1, -1, d_model)
             hidden = embeddings
             if overrides is not None and EMBEDDING_LAYER in overrides:
                 hidden = overrides[EMBEDDING_LAYER](hidden)
-            final, residuals = self._run_blocks(hidden, 0, capture, overrides)
+            final, residuals = self._run_blocks(
+                hidden,
+                0,
+                capture,
+                overrides,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                capture_index=capture_index,
+            )
             if EMBEDDING_LAYER in capture:
-                residuals[EMBEDDING_LAYER] = hidden
-            logits = self.head(final) if compute_logits else None
+                residuals[EMBEDDING_LAYER] = (
+                    hidden
+                    if capture_index is None
+                    else torch.gather(
+                        hidden, dim=1, index=capture_index.to(hidden.device)
+                    )
+                )
+            if not compute_logits:
+                logits = None
+            elif readout_positions is not None:
+                logits = self.head_at_positions(final, readout_positions)
+            else:
+                logits = self.head(final)
         return ForwardCapture(
             input_ids=input_ids,
             embeddings=embeddings,
@@ -364,18 +573,38 @@ class GlimmerAdapter:
         layer: int,
         hidden: torch.Tensor,
         compute_logits: bool = True,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        readout_positions: Sequence[int] | torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Continue the forward pass from the output of block ``layer``.
 
         ``hidden`` is the full ``[batch, seq, d]`` residual after block
         ``layer`` (``-1`` for the embedding). Positions, causal and sliding
-        masks and NoPE layers are rebuilt from the sequence length exactly as
-        in a full forward pass. Returns ``(final_residual, logits)``.
+        masks and NoPE layers are rebuilt from the sequence length (and
+        optional ``attention_mask`` / ``position_ids``) exactly as in a full
+        forward pass. Returns ``(final_residual, logits)``.
         """
         if not EMBEDDING_LAYER <= layer < self.num_layers:
             raise ValueError(f"layer {layer} outside [-1, {self.num_layers})")
-        final, _ = self._run_blocks(hidden, layer + 1, (), None)
-        return final, self.head(final) if compute_logits else None
+        if readout_positions is not None and not compute_logits:
+            raise ValueError("readout_positions requires compute_logits=True")
+        final, _ = self._run_blocks(
+            hidden,
+            layer + 1,
+            (),
+            None,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+        )
+        if not compute_logits:
+            logits = None
+        elif readout_positions is not None:
+            logits = self.head_at_positions(final, readout_positions)
+        else:
+            logits = self.head(final)
+        return final, logits
 
     @property
     def n_layers(self) -> int:
@@ -411,12 +640,25 @@ class GlimmerAdapter:
     def __call__(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.forward(input_ids)
 
-    def native_logits(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def native_logits(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Logits from the unmodified ``model.forward`` (reference path)."""
+        ids = input_ids.to(self.device)
+        kwargs: dict[str, Any] = {"input_ids": ids, "use_cache": False}
+        if attention_mask is not None or position_ids is not None:
+            resolved_mask, resolved_pos = self._resolve_mask_and_positions(
+                ids.shape[0], ids.shape[1], attention_mask, position_ids, self.device
+            )
+            if resolved_mask is not None:
+                kwargs["attention_mask"] = resolved_mask
+            kwargs["position_ids"] = resolved_pos
         with torch.no_grad():
-            return self.model(
-                input_ids=input_ids.to(self.device), use_cache=False
-            ).logits
+            return self.model(**kwargs).logits
 
     def greedy_continuation(
         self,

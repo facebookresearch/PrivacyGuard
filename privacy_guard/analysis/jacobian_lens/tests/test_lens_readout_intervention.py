@@ -27,6 +27,7 @@ from privacy_guard.analysis.jacobian_lens.lens_intervention import (
 )
 from privacy_guard.analysis.jacobian_lens.lens_readout import (
     capture_residuals,
+    fast_position_readout,
     full_vocab_ranks,
     greedy_continuation,
     head_parity,
@@ -118,6 +119,124 @@ class LensReadoutTest(unittest.TestCase):
         parity = head_parity(self.model, self.model.native_logits, self.ids)
         self.assertEqual(parity["max_abs_logit_diff"], 0.0)
         self.assertEqual(parity["top1_agreement"], self.ids.shape[1])
+        with self.subTest("fast_position_readout_single_and_batched"):
+            layers = [0, 2, 3]
+            raw = capture_residuals(self.model, self.ids, layers)
+            sliced_2d = {k: raw[k][[2, 6]] for k in layers}
+            eye = {0: torch.eye(5), 2: torch.eye(5)}
+            lens = JacobianLens(eye, n_prompts=1, d_model=5)
+            summary = fast_position_readout(
+                self.model,
+                lens,
+                sliced_2d,
+                top_k=4,
+                position_labels=["turn0_prefill", "turn1_prefix"],
+                delta_pairs=[(0, 1)],
+            )
+            by_key = {
+                (m.batch_index, m.method, m.layer, m.position_index): m
+                for m in summary.metrics
+            }
+            # Final layer KL to itself must be 0 and top1 agreement True.
+            for p_idx in (0, 1):
+                final_m = by_key[(0, "logit_lens", 3, p_idx)]
+                self.assertEqual(final_m.kl_to_final_nats, 0.0)
+                self.assertTrue(final_m.top1_agrees_with_final)
+                self.assertGreaterEqual(final_m.entropy_nats, 0.0)
+                self.assertGreaterEqual(final_m.logit_margin, 0.0)
+                self.assertGreaterEqual(final_m.topk_mass, final_m.top1_prob - 1e-6)
+            # Identity J-lens matches logit-lens with zero KL gain.
+            for gain_row in summary.jlens_kl_gains:
+                self.assertAlmostEqual(gain_row["kl_gain_nats"], 0.0, places=6)
+            # Prefix shift delta matches exact dst - src differences.
+            delta_map = {
+                (d.batch_index, d.method, d.layer): d for d in summary.prefix_deltas
+            }
+            d0 = delta_map[(0, "logit_lens", 0)]
+            src_m = by_key[(0, "logit_lens", 0, 0)]
+            dst_m = by_key[(0, "logit_lens", 0, 1)]
+            self.assertEqual(
+                (d0.src_label, d0.dst_label), ("turn0_prefill", "turn1_prefix")
+            )
+            self.assertAlmostEqual(
+                d0.entropy_delta_nats, dst_m.entropy_nats - src_m.entropy_nats, places=6
+            )
+            self.assertAlmostEqual(
+                d0.logit_margin_delta, dst_m.logit_margin - src_m.logit_margin, places=6
+            )
+            # Batched 3D [B, P, D] residuals produce per-batch rows and JSON-safe dict.
+            batched = {
+                k: torch.stack([raw[k][[2, 6]], raw[k][[1, 5]]], dim=0) for k in layers
+            }
+            batched_summary = fast_position_readout(
+                self.model, lens, batched, top_k=3, delta_pairs=[(0, 1)]
+            )
+            payload = batched_summary.to_dict()
+            self.assertEqual(len(payload["metrics"]), 2 * 2 * len(layers) * 2)
+            self.assertEqual(len(payload["prefix_deltas"]), 2 * 2 * len(layers))
+            # Non-identity directional JacobianLens produces non-zero KL gain; missing target gives kl=None.
+            rot_lens = JacobianLens(
+                {0: torch.roll(torch.eye(5), 1, dims=0)}, n_prompts=1, d_model=5
+            )
+            non_id = fast_position_readout(self.model, rot_lens, sliced_2d, top_k=3)
+            self.assertTrue(
+                any(abs(row["kl_gain_nats"]) > 1e-6 for row in non_id.jlens_kl_gains)
+            )
+            no_target = fast_position_readout(
+                self.model, None, {0: sliced_2d[0]}, top_k=3, delta_pairs=[(0, 1)]
+            )
+            self.assertTrue(all(m.kl_to_final_nats is None for m in no_target.metrics))
+            self.assertTrue(
+                all(d.kl_to_final_delta_nats is None for d in no_target.prefix_deltas)
+            )
+            # Tied top-1 logits break ties by lowest token ID regardless of top_k.
+            tied_scores = torch.full((1, 2, 16), -1.0)
+            tied_scores[0, 0, [3, 7, 11]] = 2.0
+            tied_scores[0, 1, [2, 9, 14]] = 2.0
+            zero_src = {3: torch.stack([torch.zeros(5), torch.ones(5)], dim=0)}
+            for tk in (1, 2, 5):
+                tied_sum = fast_position_readout(
+                    self.model,
+                    None,
+                    zero_src,
+                    top_k=tk,
+                    delta_pairs=[(0, 1)],
+                    head=lambda _h, s=tied_scores: s,
+                )
+                self.assertEqual([m.top1_token_id for m in tied_sum.metrics], [3, 2])
+                self.assertIsNone(tied_sum.prefix_deltas[0].residual_norm_ratio)
+            # Validation guards.
+            with self.assertRaises(ValueError):
+                fast_position_readout(self.model, None, sliced_2d, top_k=0)
+            with self.assertRaises(ValueError):
+                fast_position_readout(self.model, None, {})
+            with self.assertRaises(ValueError):
+                fast_position_readout(
+                    self.model, None, sliced_2d, position_labels=["only_one"]
+                )
+            with self.assertRaises(ValueError):
+                fast_position_readout(self.model, None, sliced_2d, delta_pairs=[(0, 5)])
+            with self.assertRaises(ValueError):
+                fast_position_readout(
+                    self.model,
+                    JacobianLens(eye, n_prompts=1, d_model=5, target_layer=1),
+                    sliced_2d,
+                )
+            with self.assertRaises(ValueError):
+                fast_position_readout(
+                    self.model,
+                    None,
+                    {0: sliced_2d[0], 2: sliced_2d[2][:1]},
+                )
+            with self.assertRaises(ValueError):
+                fast_position_readout(self.model, None, {0: torch.zeros((1, 1, 1, 5))})
+            with self.assertRaises(ValueError):
+                fast_position_readout(
+                    self.model,
+                    None,
+                    {3: sliced_2d[3]},
+                    head=lambda _h: torch.full((1, 2, 8), float("nan")),
+                )
 
 
 class LensInterventionTest(unittest.TestCase):
