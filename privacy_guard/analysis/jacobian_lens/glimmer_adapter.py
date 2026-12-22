@@ -16,7 +16,8 @@ The adapter wraps an already loaded ``MuseGlimmerForConditionalGeneration``
 
 * ``layer i`` is the output of decoder block ``i`` (0-based); ``layer -1`` is
   the normed token embedding that enters block 0.
-* ``final_residual`` is the output of the last block, before the final norm.
+* ``final_residual`` is the output of the last executed block (before the final
+  norm), or the residual at ``stop_after_layer`` when early exit is requested.
 * ``head`` applies the native output path exactly as ``model.forward`` does:
   final RMSNorm, ``lm_head``, ``output_multiplier`` and tanh softcapping.
 
@@ -457,8 +458,19 @@ class GlimmerAdapter:
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         capture_index: torch.Tensor | None = None,
+        stop_after_layer: int | None = None,
     ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
-        """Run blocks ``start..L-1`` exactly as ``MuseGlimmerTextModel.forward``."""
+        """Run blocks ``start..stop`` (``stop = num_layers - 1`` unless ``stop_after_layer`` is set)."""
+        end = self.num_layers if stop_after_layer is None else stop_after_layer + 1
+        if start >= end:
+            self._resolve_mask_and_positions(
+                hidden.shape[0],
+                hidden.shape[1],
+                attention_mask,
+                position_ids,
+                hidden.device,
+            )
+            return hidden, {}
         masks, position_embeddings, resolved_pos = self._block_context(
             hidden, attention_mask=attention_mask, position_ids=position_ids
         )
@@ -466,7 +478,7 @@ class GlimmerAdapter:
         captured: dict[int, torch.Tensor] = {}
         layer_types = self.text_config.layer_types
         rope_theta = self.text_config.layer_rope_theta
-        for index in range(start, self.num_layers):
+        for index in range(start, end):
             hidden = self._layers[index](
                 hidden,
                 attention_mask=masks[layer_types[index]],
@@ -485,6 +497,38 @@ class GlimmerAdapter:
                 )
         return hidden, captured
 
+    def _validate_layer_index(self, name: str, value: Any, max_allowed: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{name} must be an int, got {type(value).__name__}")
+        if not EMBEDDING_LAYER <= value < self.num_layers:
+            raise ValueError(f"{name} {value} outside [-1, {self.num_layers})")
+        if value > max_allowed:
+            raise ValueError(f"{name} {value} exceeds stop_after_layer={max_allowed}")
+        return value
+
+    def _validate_capture_args(
+        self,
+        layers: Sequence[int] | None,
+        compute_logits: bool,
+        overrides: Mapping[int, ResidualOverride] | None,
+        stop_after_layer: int | None,
+    ) -> list[int]:
+        max_layer = self.num_layers - 1
+        if stop_after_layer is not None:
+            max_layer = self._validate_layer_index(
+                "stop_after_layer", stop_after_layer, max_layer
+            )
+            if compute_logits:
+                raise ValueError("stop_after_layer requires compute_logits=False")
+        if overrides is not None:
+            for layer in overrides:
+                self._validate_layer_index("override layer", layer, max_layer)
+        if layers is None:
+            return list(range(max_layer + 1))
+        return [
+            self._validate_layer_index("layer", layer, max_layer) for layer in layers
+        ]
+
     def forward_capture(
         self,
         input_ids: torch.Tensor,
@@ -497,6 +541,7 @@ class GlimmerAdapter:
         position_ids: torch.Tensor | None = None,
         readout_positions: Sequence[int] | torch.Tensor | None = None,
         capture_positions: Sequence[int] | torch.Tensor | None = None,
+        stop_after_layer: int | None = None,
     ) -> ForwardCapture:
         """Forward pass returning post-block residuals for ``layers``.
 
@@ -512,16 +557,21 @@ class GlimmerAdapter:
         tokens. Pass ``readout_positions`` (1D ``[P]`` or 2D ``[B, P]``) to
         evaluate ``head`` only at selected positions (``[B, P, V]``), and
         ``capture_positions`` (in no-grad mode) to slice captured layer
-        residuals to ``[B, P, D]`` immediately.
+        residuals to ``[B, P, D]`` immediately. Pass ``stop_after_layer``
+        (with ``compute_logits=False``) to halt decoder execution right after
+        that block index (or ``-1`` for embeddings only); ``final_residual``
+        then holds the residual at ``stop_after_layer`` and default
+        ``layers=None`` captures decoder blocks ``0..stop_after_layer`` (so
+        ``layers=None, stop_after_layer=-1`` returns ``residuals={}`` while
+        ``final_residual`` holds the embeddings).
         """
         if capture_positions is not None and requires_grad:
             raise ValueError("capture_positions cannot be combined with requires_grad")
         if readout_positions is not None and not compute_logits:
             raise ValueError("readout_positions requires compute_logits=True")
-        capture = list(range(self.num_layers)) if layers is None else list(layers)
-        for layer in capture:
-            if not EMBEDDING_LAYER <= layer < self.num_layers:
-                raise ValueError(f"layer {layer} outside [-1, {self.num_layers})")
+        capture = self._validate_capture_args(
+            layers, compute_logits, overrides, stop_after_layer
+        )
         grad_context = torch.enable_grad() if requires_grad else torch.no_grad()
         with grad_context:
             embeddings = self.embed(input_ids)
@@ -545,6 +595,7 @@ class GlimmerAdapter:
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 capture_index=capture_index,
+                stop_after_layer=stop_after_layer,
             )
             if EMBEDDING_LAYER in capture:
                 residuals[EMBEDDING_LAYER] = (
