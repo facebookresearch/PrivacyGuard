@@ -30,6 +30,10 @@ from typing import Any
 
 SCHEMA_VERSION = "privacyguard.jlens_preview/v1"
 GLIMMER_TARGET_REPO_ID = "meta-models/Muse-Glimmer-30B"
+GLIMMER_1_5_TARGET_REPO_ID = "meta-models/Muse-Glimmer-1.5-30B"
+GLIMMER_TARGET_REPO_IDS: frozenset[str] = frozenset(
+    {GLIMMER_TARGET_REPO_ID, GLIMMER_1_5_TARGET_REPO_ID}
+)
 
 RUN_KINDS: tuple[str, ...] = ("real_model", "cpu_fixture", "synthetic_demo")
 MODEL_ROLES: tuple[str, ...] = ("glimmer_target", "independent_control", "fixture")
@@ -506,10 +510,11 @@ def _validate_identity(receipt: JLensPreviewReceipt) -> None:
         _validate_pinned_hashes(receipt.model_identity)
     if receipt.model_role == "glimmer_target":
         identity = receipt.model_identity
-        if identity["repo_id"] != GLIMMER_TARGET_REPO_ID:
+        repo_id = identity["repo_id"]
+        if not isinstance(repo_id, str) or repo_id not in GLIMMER_TARGET_REPO_IDS:
+            allowed = ", ".join(sorted(GLIMMER_TARGET_REPO_IDS))
             raise ReceiptValidationError(
-                f"glimmer_target requires repo_id {GLIMMER_TARGET_REPO_ID!r}, "
-                f"got {identity['repo_id']!r}"
+                f"glimmer_target requires repo_id in {{{allowed}}}, got {repo_id!r}"
             )
         if str(identity["dtype"]) not in BF16_DTYPES:
             raise ReceiptValidationError(
