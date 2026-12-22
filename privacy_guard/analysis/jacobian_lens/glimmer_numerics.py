@@ -29,6 +29,7 @@ import os
 import platform
 import sys
 import time
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -42,9 +43,7 @@ from privacy_guard.analysis.jacobian_lens.glimmer_adapter import (
     sha256_file,
 )
 from privacy_guard.analysis.jacobian_lens.glimmer_loading import (
-    GLIMMER_REPO_ID,
-    GLIMMER_REVISION_SHA,
-    GLIMMER_SHARD_SHA256,
+    GLIMMER_CHECKPOINTS,
     load_glimmer_adapter,
 )
 from privacy_guard.analysis.jacobian_lens.model_numerics import (
@@ -66,15 +65,29 @@ DEFAULT_PROMPTS: tuple[str, ...] = (
 )
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint_dir", required=True)
-    parser.add_argument("--repo_id", default=GLIMMER_REPO_ID)
-    parser.add_argument("--revision_sha", default=GLIMMER_REVISION_SHA)
+    parser.add_argument(
+        "--model",
+        default=None,
+        choices=sorted(GLIMMER_CHECKPOINTS),
+        help="pinned Muse Glimmer checkpoint preset (defaults to muse_glimmer_30b)",
+    )
+    parser.add_argument(
+        "--repo_id",
+        default=None,
+        help="registered repo ID selects its preset; custom overrides also require --revision_sha and --expected_sha256_json",
+    )
+    parser.add_argument(
+        "--revision_sha",
+        default=None,
+        help="registered revision SHA selects its preset; custom overrides also require --repo_id and --expected_sha256_json",
+    )
     parser.add_argument(
         "--expected_sha256_json",
         default=None,
-        help="JSON {shard: sha256}; defaults to the pinned GLIMMER_SHARD_SHA256",
+        help="JSON {shard: sha256}; registered 1.0/1.5 hashes select their preset, while custom checkpoints also require --repo_id and --revision_sha",
     )
     parser.add_argument("--output", required=True)
     parser.add_argument("--device", default="cuda")
@@ -95,7 +108,7 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="receipt from another precision/device to compare gradient sketches with",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def _ints(text: str) -> list[int]:
@@ -185,17 +198,18 @@ def _environment(device: str) -> dict[str, Any]:
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     args = _parse_args()
-    expected = GLIMMER_SHARD_SHA256
+    expected: Mapping[str, str] | None = None
     if args.expected_sha256_json is not None:
         with open(args.expected_sha256_json) as handle:
             expected = json.load(handle)
     adapter, report = load_glimmer_adapter(
         args.checkpoint_dir,
-        expected,
+        expected_sha256=expected,
         revision_sha=args.revision_sha,
         repo_id=args.repo_id,
         device=args.device,
         dtype=getattr(torch, args.dtype),
+        model=args.model,
     )
     receipt = _build_receipt(adapter, args)
     receipt["load_report"] = report.to_dict()

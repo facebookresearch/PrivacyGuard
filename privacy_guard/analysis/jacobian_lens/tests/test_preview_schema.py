@@ -10,15 +10,18 @@
 # limitations under the License.
 
 import copy
+import dataclasses
 import unittest
 from collections.abc import Callable
 from typing import Any
 
 from privacy_guard.analysis.jacobian_lens.preview_fixture import fixture_receipt_dict
 from privacy_guard.analysis.jacobian_lens.preview_schema import (
+    GLIMMER_1_5_TARGET_REPO_ID,
     GLIMMER_TARGET_REPO_ID,
     JLensPreviewReceipt,
     ReceiptValidationError,
+    validate_receipt,
 )
 
 
@@ -219,12 +222,40 @@ class PreviewSchemaTest(unittest.TestCase):
                 with self.assertRaises(ReceiptValidationError):
                     JLensPreviewReceipt.from_dict(data)
 
-        data = fixture_receipt_dict()
-        data["receipt_sha256"] = None
-        _as_glimmer(data)
-        self.assertEqual(
-            JLensPreviewReceipt.from_dict(data).model_role, "glimmer_target"
-        )
+        for repo_id in (GLIMMER_TARGET_REPO_ID, GLIMMER_1_5_TARGET_REPO_ID):
+            with self.subTest(glimmer_target=repo_id):
+                data = fixture_receipt_dict()
+                data["receipt_sha256"] = None
+                _as_glimmer(data)
+                data["model_identity"]["repo_id"] = repo_id
+                self.assertEqual(
+                    JLensPreviewReceipt.from_dict(data).model_role, "glimmer_target"
+                )
+
+        with self.subTest("glimmer_1_5_assistant_rejected"):
+            data = fixture_receipt_dict()
+            data["receipt_sha256"] = None
+            _as_glimmer(data)
+            data["model_identity"]["repo_id"] = (
+                GLIMMER_1_5_TARGET_REPO_ID + "-assistant"
+            )
+            with self.assertRaises(ReceiptValidationError):
+                JLensPreviewReceipt.from_dict(data)
+
+        with self.subTest("unhashable_repo_id_raises_validation_error"):
+            data = fixture_receipt_dict()
+            data["receipt_sha256"] = None
+            _as_glimmer(data)
+            receipt = JLensPreviewReceipt.from_dict(data)
+            bad_receipt = dataclasses.replace(
+                receipt,
+                model_identity={
+                    **receipt.model_identity,
+                    "repo_id": [GLIMMER_TARGET_REPO_ID],
+                },
+            )
+            with self.assertRaises(ReceiptValidationError):
+                validate_receipt(bad_receipt)
 
     def test_rejects_inconsistent_readouts(self) -> None:
         cases: dict[str, Callable[[dict[str, Any]], None]] = {

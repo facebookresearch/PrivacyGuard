@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from collections.abc import Sequence
 from typing import cast
+from unittest import mock
 
 import torch
 from privacy_guard.analysis.jacobian_lens import glimmer_preview_pipeline as pipeline
@@ -290,6 +291,39 @@ class GlimmerPreviewPipelineTest(unittest.TestCase):
             self.args.lens, self.args.fit_manifest = lens_paths[0], manifest_paths[1]
             with self.assertRaises(ValueError):
                 pipeline.lens_record(self.args, JacobianLens.load(lens_paths[0]))
+        with self.subTest("fit manifest checkpoint must match loaded model"):
+            self.args.lens, self.args.fit_manifest = lens_paths[0], manifest_paths[0]
+            matching = pipeline.lens_record(
+                self.args, JacobianLens.load(lens_paths[0]), model_identity=IDENTITY
+            )
+            self.assertIsNotNone(matching)
+            other_identity = {**IDENTITY, "revision_sha": "f" * 40}
+            with self.assertRaises(ValueError):
+                pipeline.lens_record(
+                    self.args,
+                    JacobianLens.load(lens_paths[0]),
+                    model_identity=other_identity,
+                )
+        with self.subTest("merge rejects mismatched --model"):
+            bad_model_args = pipeline.parse_args(
+                [
+                    "merge",
+                    "--checkpoint-dir",
+                    self.tmp,
+                    "--out-dir",
+                    self.tmp,
+                    "--private-dir",
+                    self.tmp,
+                    "--model",
+                    "muse_glimmer_1_5_30b",
+                    "--shard-lenses",
+                    *lens_paths,
+                    "--shard-manifests",
+                    *manifest_paths,
+                ]
+            )
+            with self.assertRaises(ValueError):
+                pipeline.cmd_merge(bad_model_args)
         for bad in (["--shard", "2", "--num-shards", "2"], ["--num-shards", "0"]):
             with self.subTest(shards=bad), self.assertRaises(SystemExit):
                 pipeline.parse_args(
@@ -311,3 +345,54 @@ class GlimmerPreviewPipelineTest(unittest.TestCase):
         self.assertIn(
             "--shard-lenses PRIVATE/LENS_SHARD.pt:0 PRIVATE/LENS_SHARD.pt:1", command
         )
+        with self.subTest("model_preset_cli_and_load"):
+            default_merge = pipeline.parse_args(
+                [
+                    "merge",
+                    "--checkpoint-dir",
+                    "c",
+                    "--out-dir",
+                    "o",
+                    "--private-dir",
+                    "p",
+                ]
+            )
+            self.assertIsNone(default_merge.model)
+            self.assertNotIn("--model", pipeline.public_command(default_merge))
+            parsed = pipeline.parse_args(
+                [
+                    "run",
+                    "--checkpoint-dir",
+                    "c",
+                    "--out-dir",
+                    "o",
+                    "--private-dir",
+                    "p",
+                    "--model",
+                    "muse_glimmer_1_5_30b",
+                ]
+            )
+            self.assertEqual(parsed.model, "muse_glimmer_1_5_30b")
+            self.assertIn(
+                "--model muse_glimmer_1_5_30b", pipeline.public_command(parsed)
+            )
+            fake_report = mock.Mock()
+            fake_report.to_dict.return_value = {}
+            fake_adapter = mock.Mock()
+            fake_adapter.tokenizer = _CharTokenizer()
+            fake_adapter.identity.return_value.to_dict.return_value = dict(IDENTITY)
+            with mock.patch.object(
+                pipeline,
+                "load_glimmer_adapter",
+                return_value=(fake_adapter, fake_report),
+            ) as mock_load:
+                pipeline.load(parsed)
+                mock_load.assert_called_once_with(
+                    "c", device="cuda", model="muse_glimmer_1_5_30b"
+                )
+                mock_load.reset_mock()
+                legacy = argparse.Namespace(checkpoint_dir="c", device="cpu")
+                pipeline.load(legacy)
+                mock_load.assert_called_once_with(
+                    "c", device="cpu", model="muse_glimmer_30b"
+                )

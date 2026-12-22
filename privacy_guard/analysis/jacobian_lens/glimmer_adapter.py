@@ -31,6 +31,7 @@ import inspect
 import logging
 import os
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
@@ -103,14 +104,36 @@ def sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
-def hash_checkpoint_dir(checkpoint_dir: str) -> dict[str, str]:
-    """SHA-256 of every safetensors shard, keyed by file name."""
+_DEFAULT_MAX_HASH_WORKERS: int = 8
+
+
+def hash_checkpoint_dir(
+    checkpoint_dir: str,
+    max_workers: int | None = None,
+) -> dict[str, str]:
+    """SHA-256 of every safetensors shard, keyed by file name.
+
+    Hashes multi-shard checkpoints in parallel across threads (OpenSSL SHA-256
+    releases the GIL) while preserving deterministic sorted key order.
+    """
+    if max_workers is not None and max_workers < 1:
+        raise ValueError(f"max_workers must be >= 1, got {max_workers}")
     names = sorted(
         name for name in os.listdir(checkpoint_dir) if name.endswith(".safetensors")
     )
     if not names:
         raise FileNotFoundError(f"no .safetensors files in {checkpoint_dir}")
-    return {name: sha256_file(os.path.join(checkpoint_dir, name)) for name in names}
+    paths = [os.path.join(checkpoint_dir, name) for name in names]
+    workers = (
+        min(len(names), os.cpu_count() or 1, _DEFAULT_MAX_HASH_WORKERS)
+        if max_workers is None
+        else min(len(names), max_workers)
+    )
+    if workers <= 1:
+        return {name: sha256_file(path) for name, path in zip(names, paths)}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        digests = list(pool.map(sha256_file, paths))
+    return dict(zip(names, digests))
 
 
 @functools.cache
