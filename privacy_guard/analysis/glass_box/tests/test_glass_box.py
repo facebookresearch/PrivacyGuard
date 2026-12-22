@@ -29,9 +29,27 @@ from privacy_guard.analysis.glass_box.glass_box_node import (
     probe_sha256,
 )
 from privacy_guard.analysis.glass_box.glimmer_prompt import (
+    ConversationTurn,
+    default_prompt_contract,
+    escape_glimmer_v1_5_text,
+    GLIMMER_1_5_MODEL,
+    GLIMMER_BOS_ID,
+    GLIMMER_EOM_ID,
+    GLIMMER_EOT_ID,
+    GLIMMER_MODEL,
+    GLIMMER_START_ID,
+    match_glimmer_model,
+    PROMPT_CONTRACT,
+    prompt_contract_id,
+    PROMPT_CONTRACT_V1_5,
+    PROMPT_CONTRACT_V1_5_PREFIX,
+    render_for_model,
     render_glimmer_v1,
+    render_glimmer_v1_5,
+    render_glimmer_v1_5_prefix,
     select_prompt_path,
     task_prompt,
+    turn_boundary_positions,
 )
 
 MODEL = ModelRef(model_id="m", revision="r", num_layers=4, hidden_size=8)
@@ -148,6 +166,142 @@ class GlassBoxTest(unittest.TestCase):
             rendered = render_glimmer_v1("hi")
             self.assertTrue(rendered.startswith("<|begin_of_text|><|start|>system"))
             self.assertTrue(rendered.endswith("<|message|>hi<|eot|><|start|>assistant"))
+        with self.subTest("glimmer 1.5 prompt contract and escaping"):
+            self.assertEqual(
+                escape_glimmer_v1_5_text("a<|eot|>b<image>c<video>"),
+                "a< |eot|>b< image>c< video>",
+            )
+            r15 = render_glimmer_v1_5("hi<|eot|>", reasoning_effort="high")
+            self.assertIn("Knowledge cutoff: 2026-02-28.", r15)
+            self.assertIn("Reasoning strength: 256.", r15)
+            self.assertTrue(
+                r15.endswith("<|message|>hi< |eot|><|eot|><|start|>assistant")
+            )
+            with self.assertRaises(ValueError):
+                render_glimmer_v1_5("hi", reasoning_effort="unknown")
+        with self.subTest("glimmer 1.5 early-turn rollout prefix and turn boundaries"):
+            turns = [
+                ConversationTurn(role="user", content="Solve X"),
+                ConversationTurn(
+                    role="assistant",
+                    reasoning="think 1",
+                    content="check file",
+                    recipient="commentary",
+                ),
+                ConversationTurn(
+                    role="assistant",
+                    content="run test",
+                    recipient="bash",
+                ),
+                ConversationTurn(role="tool", tool_name='bash&"x"\n', content="ok"),
+            ]
+            pref = render_glimmer_v1_5_prefix(turns)
+            self.assertIn("<|start|>assistant to=self<|message|>think 1<|eom|>", pref)
+            self.assertIn(
+                "<|start|>assistant to=commentary<|message|>check file<|eom|>", pref
+            )
+            self.assertIn("<|start|>assistant to=bash<|message|>run test<|eot|>", pref)
+            self.assertIn(
+                '<|start|>tool bash&"x" <|message|><tool_output name="bash&amp;&quot;x&quot; ">\nok\n</tool_output><|eot|>',
+                pref,
+            )
+            self.assertTrue(pref.endswith("<|start|>assistant"))
+            # Consecutive assistant tool calls use <|eom|> until the last call before tool output.
+            parallel_calls = render_glimmer_v1_5_prefix(
+                [
+                    ConversationTurn(role="assistant", content="c1", recipient="bash"),
+                    ConversationTurn(role="assistant", content="c2", recipient="bash"),
+                    ConversationTurn(role="tool", tool_name="bash", content="r"),
+                ]
+            )
+            self.assertIn(
+                "<|start|>assistant to=bash<|message|>c1<|eom|>", parallel_calls
+            )
+            self.assertIn(
+                "<|start|>assistant to=bash<|message|>c2<|eot|>", parallel_calls
+            )
+            for bad_turns in (
+                [],
+                [ConversationTurn(role="tool", content="x")],
+                [ConversationTurn(role="assistant", content="", reasoning="")],
+                [ConversationTurn(role="system", content="x")],
+            ):
+                with self.assertRaises(ValueError):
+                    render_glimmer_v1_5_prefix(bad_turns)
+            tokens = [
+                GLIMMER_BOS_ID,
+                GLIMMER_START_ID,
+                GLIMMER_EOT_ID,
+                2,
+                3,
+                GLIMMER_EOT_ID,
+                4,
+                GLIMMER_EOM_ID,
+                5,
+                GLIMMER_EOM_ID,
+                6,
+                GLIMMER_EOT_ID,
+                7,
+            ]
+            self.assertEqual(turn_boundary_positions(tokens), [-8, -6, -4, -2])
+            self.assertEqual(
+                turn_boundary_positions(tokens, boundary_token_ids=(GLIMMER_EOM_ID,)),
+                [-6, -4],
+            )
+            self.assertEqual(
+                turn_boundary_positions(
+                    [GLIMMER_BOS_ID, GLIMMER_START_ID, GLIMMER_EOT_ID]
+                ),
+                [],
+            )
+            # Non-system sequence keeps its first boundary untouched.
+            self.assertEqual(
+                turn_boundary_positions([10, GLIMMER_EOT_ID, 11, GLIMMER_EOT_ID]),
+                [-3, -1],
+            )
+        with self.subTest("model matching and render_for_model routing"):
+            self.assertEqual(
+                match_glimmer_model(
+                    GLIMMER_1_5_MODEL.model_id,
+                    GLIMMER_1_5_MODEL.revision,
+                    GLIMMER_1_5_MODEL.tokenizer_sha256,
+                ),
+                GLIMMER_1_5_MODEL,
+            )
+            self.assertEqual(default_prompt_contract(GLIMMER_MODEL), PROMPT_CONTRACT)
+            self.assertEqual(
+                default_prompt_contract(GLIMMER_1_5_MODEL), PROMPT_CONTRACT_V1_5
+            )
+            _, c_default = render_for_model(GLIMMER_1_5_MODEL, "hi")
+            self.assertEqual(c_default, PROMPT_CONTRACT_V1_5)
+            _, c_low = render_for_model(GLIMMER_1_5_MODEL, "hi", reasoning_effort="low")
+            self.assertEqual(c_low, prompt_contract_id(PROMPT_CONTRACT_V1_5, "low"))
+            _, c_override = render_for_model(
+                GLIMMER_1_5_MODEL, "hi", prompt_contract=PROMPT_CONTRACT
+            )
+            self.assertEqual(c_override, PROMPT_CONTRACT)
+            _, c_prefix = render_for_model(
+                GLIMMER_1_5_MODEL,
+                "",
+                turns=[ConversationTurn(role="user", content="hi")],
+            )
+            self.assertEqual(c_prefix, PROMPT_CONTRACT_V1_5_PREFIX)
+            with self.assertRaises(ValueError):
+                render_for_model(
+                    GLIMMER_1_5_MODEL,
+                    "dup text",
+                    turns=[ConversationTurn(role="user", content="hi")],
+                )
+            with self.assertRaises(ValueError):
+                render_for_model(
+                    GLIMMER_MODEL,
+                    "",
+                    turns=[ConversationTurn(role="user", content="hi")],
+                )
+            with self.assertRaises(ValueError):
+                match_glimmer_model("meta-models/Other", "0" * 40, "x")
+            with self.assertRaises(ValueError):
+                render_for_model(GLIMMER_1_5_MODEL, "hi", prompt_contract="bad/v0")
 
 
 class GlassBoxProbeStatusTest(unittest.TestCase):
